@@ -1,0 +1,31 @@
+Nour Sketch V1.0 for Linux (x86_64)
+====================================
+
+One file: Nour-Sketch-V1.0-Linux-x86_64-Setup.run
+Made for Nobara / Fedora with KDE Plasma (Wayland or X11); works on other
+desktop Linux too. No administrator password, nothing is downloaded.
+
+Install
+  1. Open a terminal in the folder with the file.
+  2. Run:   sh Nour-Sketch-V1.0-Linux-x86_64-Setup.run
+  3. Open Nour Sketch from the application menu (Graphics).
+
+Remove
+  sh Nour-Sketch-V1.0-Linux-x86_64-Setup.run --uninstall
+  (saved sketches and settings stay where they are)
+
+Where things go
+  App:       ~/.local/share/NourSketch
+  Menu:      ~/.local/share/applications/nour-sketch.desktop
+  Settings:  ~/.local/share/Nour Sketch
+  Saves:     ~/Pictures/Nour Sketch, until you choose another folder
+
+On a touchscreen (e.g. Asus ROG Flow Z13)
+  pen draws · one finger moves the sheet · two fingers pinch to zoom
+  two-finger tap undoes · fingers turn the knobs and press the buttons
+
+Shortcuts use Ctrl: Ctrl+Z undo, Ctrl+Shift+Z redo, Ctrl+V paste picture,
+Ctrl+S save, Ctrl+N clear sheet, Ctrl+0 fit, Ctrl+Q close.
+
+Check the file (optional)
+  sha256sum -c Nour-Sketch-V1.0-Linux-x86_64-Setup.run.sha256

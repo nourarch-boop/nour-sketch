@@ -1,0 +1,43 @@
+name: Linux build and test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04   # older glibc, so the build runs on newer systems such as Nobara / Fedora
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Unit tests
+        run: cargo test --release --locked
+
+      - name: Installer
+        run: sh linux/make-setup.sh
+
+      - name: Install, draw, save and open a window in Fedora
+        run: docker run --rm -v "$PWD:/w" fedora:42 bash /w/linux/ci-test.sh
+
+      - name: Pack the results
+        if: always()
+        run: sudo chown -R "$(id -u)" results 2>/dev/null; cd results 2>/dev/null && zip -r ../linux-test-results.zip . || true
+
+      - name: Put the installer and results on the draft release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view v1.0 >/dev/null 2>&1 || gh release create v1.0 --draft --title "Nour Sketch V1.0" --notes "Draft. Linux installer built and tested by GitHub Actions."
+          gh release upload v1.0 dist/*Setup.run dist/*.sha256 "linux/INSTALL ON LINUX.txt" --clobber || true
+          [ -f linux-test-results.zip ] && gh release upload v1.0 linux-test-results.zip --clobber || true

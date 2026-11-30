@@ -1,0 +1,5 @@
+target/
+dist/
+results/
+linux-test-results.zip
+.DS_Store
