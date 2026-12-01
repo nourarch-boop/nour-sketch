@@ -11,6 +11,8 @@ mod knob;
 mod script;
 mod store;
 mod stroke;
+#[cfg(target_os = "linux")]
+mod tablet;
 mod text;
 mod theme;
 
@@ -108,6 +110,8 @@ struct Runner {
     window: Option<Arc<Window>>,
     pixels: Option<Pixels<'static>>,
     app: Option<App>,
+    #[cfg(target_os = "linux")]
+    tablet: Option<tablet::WaylandTablet>,
     cursor: Cursor,
     quit_at: Option<Instant>,
 }
@@ -182,6 +186,36 @@ impl Runner {
             win.request_redraw();
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn poll_tablet(&mut self, el: &ActiveEventLoop) {
+        let Some(tab) = self.tablet.as_mut() else { return };
+        let events = tab.poll();
+        if events.is_empty() {
+            return;
+        }
+        if let Some(app) = self.app.as_mut() {
+            for ev in events {
+                match ev {
+                    tablet::TabletEvent::Move { x, y, pressure } => app.pen_move(x, y, pressure),
+                    tablet::TabletEvent::Down { x, y, pressure, eraser } => app.pen_down(x, y, pressure, eraser),
+                    tablet::TabletEvent::Up => app.pen_up(),
+                }
+            }
+        }
+        self.after_event(el);
+    }
+
+    fn tablet_in_proximity(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.tablet.as_ref().is_some_and(|t| t.in_proximity())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
 }
 
 impl ApplicationHandler for Runner {
@@ -232,6 +266,10 @@ impl ApplicationHandler for Runner {
             .build()
             .expect("could not start the graphics (Metal / Vulkan / OpenGL)");
         let app = App::new(self.opts.data_dir.clone(), size.width as f32 / sf, size.height as f32 / sf, sf);
+        #[cfg(target_os = "linux")]
+        {
+            self.tablet = tablet::WaylandTablet::new(&window);
+        }
         self.pixels = Some(pixels);
         self.app = Some(app);
         self.window = Some(window.clone());
@@ -274,6 +312,8 @@ impl ApplicationHandler for Runner {
                 }
             }
             WindowEvent::RedrawRequested => {
+                #[cfg(target_os = "linux")]
+                self.poll_tablet(el);
                 if let (Some(app), Some(px)) = (self.app.as_mut(), self.pixels.as_mut()) {
                     let busy = app.tick();
                     let tex = px.texture();
@@ -290,18 +330,22 @@ impl ApplicationHandler for Runner {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some(app) = self.app.as_mut() {
-                    app.pointer_move(position.x as f32 / sf, position.y as f32 / sf);
+                if !self.tablet_in_proximity() {
+                    if let Some(app) = self.app.as_mut() {
+                        app.pointer_move(position.x as f32 / sf, position.y as f32 / sf);
+                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if let Some(app) = self.app.as_mut() {
-                    let (x, y) = app.ptr;
-                    match (button, state) {
-                        (MouseButton::Left, ElementState::Pressed) => app.pointer_down(x, y),
-                        (MouseButton::Left, ElementState::Released) => app.pointer_up(),
-                        (MouseButton::Right, ElementState::Pressed) => app.pointer_down_right(x, y),
-                        _ => {}
+                if !self.tablet_in_proximity() {
+                    if let Some(app) = self.app.as_mut() {
+                        let (x, y) = app.ptr;
+                        match (button, state) {
+                            (MouseButton::Left | MouseButton::Other(0x14a), ElementState::Pressed) => app.pointer_down(x, y),
+                            (MouseButton::Left | MouseButton::Other(0x14a), ElementState::Released) => app.pointer_up(),
+                            (MouseButton::Right, ElementState::Pressed) => app.pointer_down_right(x, y),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -377,6 +421,8 @@ impl ApplicationHandler for Runner {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        #[cfg(target_os = "linux")]
+        self.poll_tablet(el);
         if let Some(app) = self.app.as_mut() {
             app.maybe_save();
         }
@@ -424,7 +470,16 @@ fn main() {
     };
     #[cfg(not(target_os = "macos"))]
     let event_loop = EventLoop::new().expect("event loop");
-    let mut runner = Runner { opts, window: None, pixels: None, app: None, cursor: Cursor::Default, quit_at: None };
+    let mut runner = Runner {
+        opts,
+        window: None,
+        pixels: None,
+        app: None,
+        #[cfg(target_os = "linux")]
+        tablet: None,
+        cursor: Cursor::Default,
+        quit_at: None,
+    };
     if let Err(e) = event_loop.run_app(&mut runner) {
         eprintln!("Nour Sketch stopped: {e}");
     }

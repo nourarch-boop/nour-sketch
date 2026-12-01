@@ -260,6 +260,8 @@ pub struct App {
     /// Changes since the last save to a picture file.
     pub unsaved: bool,
     pub save_dir: PathBuf,
+    pen_pressure: Option<f32>,
+    pen_eraser: bool,
 }
 
 /// Draws a picture into `rect` (sheet units) through the sheet transform `tf`.
@@ -485,6 +487,8 @@ impl App {
             quit_now: false,
             unsaved: sheet_unsaved,
             save_dir: st.save_dir.as_ref().map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(App::default_dir),
+            pen_pressure: None,
+            pen_eraser: false,
         };
         app.load_pictures(&sheet_pics);
         app.refresh_chips();
@@ -1129,7 +1133,30 @@ impl App {
 
     // ------------------------------------------------------------------ pointer
 
+    pub fn pen_down(&mut self, x: f32, y: f32, pressure: Option<f32>, eraser: bool) {
+        self.pen_pressure = pressure;
+        self.pen_eraser = eraser;
+        self.pointer_down_at(x, y);
+    }
+
+    pub fn pen_move(&mut self, x: f32, y: f32, pressure: Option<f32>) {
+        self.pen_pressure = pressure;
+        self.pointer_move_at(x, y);
+    }
+
+    pub fn pen_up(&mut self) {
+        self.pointer_up();
+        self.pen_pressure = None;
+        self.pen_eraser = false;
+    }
+
     pub fn pointer_down(&mut self, x: f32, y: f32) {
+        self.pen_pressure = None;
+        self.pen_eraser = false;
+        self.pointer_down_at(x, y);
+    }
+
+    fn pointer_down_at(&mut self, x: f32, y: f32) {
         self.ptr = (x, y);
         self.dirty = true;
         if self.closing {
@@ -1252,7 +1279,14 @@ impl App {
     }
 
     fn canvas_down(&mut self, x: f32, y: f32) {
-        let t = if self.space { Tool::Hand } else { self.tool() };
+        let t = if self.space {
+            Tool::Hand
+        } else if self.pen_eraser {
+            // the eraser end of the pen
+            Tool::Eraser
+        } else {
+            self.tool()
+        };
         if t != Tool::Hand {
             // back to sketching: the left knob goes back to zoom
             self.knob_to_zoom();
@@ -1274,7 +1308,8 @@ impl App {
                 let dt = if t.draws() { t } else { Tool::ALL[self.last_draw] };
                 let s = self.sets[dt.index()];
                 let p = self.to_sheet(x, y);
-                self.live = Some(Stroke { tool: dt, color: self.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts: vec![[p.0, p.1, 0.6]] });
+                let p0 = self.pen_pressure.map(|pr| pr.clamp(0.05, 1.0)).unwrap_or(0.6);
+                self.live = Some(Stroke { tool: dt, color: self.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts: vec![[p.0, p.1, p0]] });
                 self.drag = Drag::Draw;
                 if dt == Tool::Eraser {
                     self.erase_tail();
@@ -1284,6 +1319,11 @@ impl App {
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) {
+        self.pen_pressure = None;
+        self.pointer_move_at(x, y);
+    }
+
+    fn pointer_move_at(&mut self, x: f32, y: f32) {
         let (px, py) = self.ptr;
         self.ptr = (x, y);
         match self.drag {
@@ -1400,8 +1440,13 @@ impl App {
                 if dpx < 0.8 {
                     return;
                 }
-                let target = (1.1 - dpx / 22.0).clamp(0.3, 1.0);
-                let p = last[2] * 0.6 + target * 0.4;
+                let p = match self.pen_pressure {
+                    Some(pr) => last[2] * 0.45 + pr.clamp(0.05, 1.0) * 0.55,
+                    None => {
+                        let target = (1.1 - dpx / 22.0).clamp(0.3, 1.0);
+                        last[2] * 0.6 + target * 0.4
+                    }
+                };
                 st.pts.push([sx, sy, p]);
             }
         }
