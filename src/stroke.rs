@@ -305,6 +305,62 @@ fn weighted_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32, lo: f32, taper_e
     pb.finish()
 }
 
+fn rdp_keep(pts: &[[f32; 3]], a: usize, b: usize, eps2: f32, keep: &mut [bool]) {
+    if b <= a + 1 {
+        return;
+    }
+    let (ax, ay) = (pts[a][0], pts[a][1]);
+    let (bx, by) = (pts[b][0], pts[b][1]);
+    let (dx, dy) = (bx - ax, by - ay);
+    let len2 = dx * dx + dy * dy;
+    let mut best_i = a;
+    let mut best_d2 = -1.0f32;
+    for (i, p) in pts.iter().enumerate().take(b).skip(a + 1) {
+        let d2 = if len2 < 1e-6 {
+            (p[0] - ax).powi(2) + (p[1] - ay).powi(2)
+        } else {
+            let t = (((p[0] - ax) * dx + (p[1] - ay) * dy) / len2).clamp(0.0, 1.0);
+            let px = ax + dx * t;
+            let py = ay + dy * t;
+            (p[0] - px).powi(2) + (p[1] - py).powi(2)
+        };
+        if d2 > best_d2 {
+            best_d2 = d2;
+            best_i = i;
+        }
+    }
+    if best_d2 > eps2 && best_i > a && best_i < b {
+        keep[best_i] = true;
+        rdp_keep(pts, a, best_i, eps2, keep);
+        rdp_keep(pts, best_i, b, eps2, keep);
+    }
+}
+
+/// Simplifies and smooths a stroke's control points while keeping its start and end fixed.
+pub fn smooth_points(pts: &mut Vec<[f32; 3]>, eps: f32, passes: usize) {
+    if pts.len() < 3 {
+        return;
+    }
+    let mut keep = vec![false; pts.len()];
+    keep[0] = true;
+    keep[pts.len() - 1] = true;
+    rdp_keep(pts, 0, pts.len() - 1, eps * eps, &mut keep);
+    let mut out: Vec<[f32; 3]> = pts.iter().zip(keep.iter()).filter(|(_, &k)| k).map(|(&p, _)| p).collect();
+    if out.len() < 3 {
+        *pts = out;
+        return;
+    }
+    for _ in 0..passes {
+        let prev = out.clone();
+        for i in 1..out.len() - 1 {
+            for k in 0..3 {
+                out[i][k] = 0.25 * prev[i - 1][k] + 0.5 * prev[i][k] + 0.25 * prev[i + 1][k];
+            }
+        }
+    }
+    *pts = out;
+}
+
 /// Arabic calligraphy chisel-nib (Qalam) stroke: a flat angled nib (~70°) swept
 /// along the smoothed curve for crisp thick/thin transitions and angled ends.
 fn qalam_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32, pen: bool) -> Option<Path> {

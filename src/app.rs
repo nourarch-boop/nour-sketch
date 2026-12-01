@@ -53,6 +53,7 @@ pub enum Hit {
     Paste,
     PicDone,
     PicRemove,
+    SmoothQalam,
     Page(usize),
     NewPaper,
     Folder,
@@ -1050,6 +1051,12 @@ impl App {
                     self.after_change();
                 }
             }
+            Hit::SmoothQalam => {
+                if self.doc.smooth_last_stroke(|st| stroke::smooth_points(&mut st.pts, 2.5, 3)) {
+                    self.status = "Smoothed Qalam stroke.".into();
+                    self.after_change();
+                }
+            }
         }
         self.dirty = true;
     }
@@ -1117,7 +1124,10 @@ impl App {
         }
     }
 
-    fn commit(&mut self, st: Stroke) {
+    fn commit(&mut self, mut st: Stroke) {
+        if st.tool == Tool::Qalam {
+            stroke::smooth_points(&mut st.pts, 1.8, 2);
+        }
         let fast = self.cache_valid();
         if fast && st.tool != Tool::Eraser {
             let tf = self.tf();
@@ -2182,6 +2192,7 @@ impl App {
         // interface
         self.hits.clear();
         self.circles.clear();
+        self.draw_qalam_smooth_btn(pm, &p);
         self.draw_top(pm, &p);
         self.draw_papers(pm, &p);
         self.draw_strip(pm, &p);
@@ -2716,6 +2727,37 @@ impl App {
             self.fonts.draw_c(pm, &title, cx, cy + if small { 0.0 } else { 2.0 }, tfs, Weight::Bold, 0xf1f1f1, 1.0, 0.2, s);
             self.fonts.draw_c(pm, &value, cx, cy + if small { 14.5 } else { 19.0 }, vfs, Weight::Regular, 0xffffff, 0.6, 0.0, s);
         }
+    }
+
+    fn draw_qalam_smooth_btn(&mut self, pm: &mut PixmapMut, p: &Pal) {
+        if self.closing || self.export_mode || self.placing.is_some() || self.live.is_some() || !self.sel.is_empty() {
+            return;
+        }
+        let Some(last) = self.doc.strokes.last() else { return };
+        if last.tool != Tool::Qalam || last.pts.len() < 3 {
+            return;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for pt in &last.pts {
+            let sx = self.ox + pt[0] * self.zoom;
+            let sy = self.oy + pt[1] * self.zoom;
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+            max_y = max_y.max(sy);
+        }
+        if !min_x.is_finite() {
+            return;
+        }
+        let pad = last.size * self.zoom * 0.5;
+        let (ax, _, aw, _) = self.fit_area();
+        let label = "Smooth";
+        let bw = self.fonts.measure(label, 12.0, Weight::Bold, 0.0) + 26.0;
+        let bx = ((min_x + max_x) * 0.5 - bw * 0.5).clamp(ax + 8.0, (ax + aw - bw - 8.0).max(ax + 8.0));
+        let by = (max_y + pad + 24.0).clamp(TB + 24.0, self.h - SH - 24.0);
+        fill_rrect(pm, self.scale, bx, by - 14.0, bw, 32.0, 9.0, color(0, p.shadow));
+        self.card_btn(pm, p, bx, by, label, Hit::SmoothQalam);
     }
 
     fn draw_knob(&mut self, pm: &mut PixmapMut, p: &Pal) {

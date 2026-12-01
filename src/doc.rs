@@ -214,6 +214,21 @@ impl Doc {
         self.version += 1;
     }
 
+    /// Modifies the most recent stroke (as one undoable step) and bumps the version.
+    pub fn smooth_last_stroke(&mut self, mut f: impl FnMut(&mut Stroke)) -> bool {
+        if self.strokes.is_empty() {
+            return false;
+        }
+        self.remember();
+        if let Some(last) = self.strokes.last_mut() {
+            f(Arc::make_mut(last));
+            self.version += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set(&mut self, strokes: Vec<Arc<Stroke>>) {
         self.remember();
         self.strokes = strokes;
