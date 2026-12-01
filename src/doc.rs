@@ -78,12 +78,27 @@ pub struct Snap {
     pub pictures: Vec<Arc<Picture>>,
 }
 
+/// A paper that is not on screen: its drawing, pictures and its own undo history.
+#[derive(Clone, Default)]
+pub struct PageData {
+    pub strokes: Vec<Arc<Stroke>>,
+    pub pictures: Vec<Arc<Picture>>,
+    pub undo: Vec<Snap>,
+    pub redo: Vec<Snap>,
+}
+
+/// The papers of this session. The paper on screen lives in the fields below
+/// (strokes, pictures, undo, redo); the others wait in `pages`.
 #[derive(Default)]
 pub struct Doc {
     pub strokes: Vec<Arc<Stroke>>,
     pub pictures: Vec<Arc<Picture>>,
     pub undo: Vec<Snap>,
     pub redo: Vec<Snap>,
+    /// One slot per paper; the slot of the paper on screen is empty while it is shown.
+    pub pages: Vec<PageData>,
+    /// Which paper is on screen (0 = paper 1).
+    pub cur: usize,
     pub paper: Paper,
     pub size: SheetSize,
     pub portrait: bool,
@@ -105,6 +120,73 @@ impl Doc {
         } else {
             (a, b)
         }
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len().max(1)
+    }
+
+    fn park(&mut self) -> PageData {
+        PageData {
+            strokes: std::mem::take(&mut self.strokes),
+            pictures: std::mem::take(&mut self.pictures),
+            undo: std::mem::take(&mut self.undo),
+            redo: std::mem::take(&mut self.redo),
+        }
+    }
+
+    fn show(&mut self, p: PageData) {
+        self.strokes = p.strokes;
+        self.pictures = p.pictures;
+        self.undo = p.undo;
+        self.redo = p.redo;
+        self.version += 1;
+        self.pic_version += 1;
+    }
+
+    /// Puts paper `i` on screen; the current one keeps its drawing and history.
+    pub fn switch_to(&mut self, i: usize) {
+        if self.pages.is_empty() {
+            self.pages.push(PageData::default());
+        }
+        if i == self.cur || i >= self.pages.len() {
+            return;
+        }
+        let live = self.park();
+        self.pages[self.cur] = live;
+        let next = std::mem::take(&mut self.pages[i]);
+        self.show(next);
+        self.cur = i;
+    }
+
+    /// A fresh paper after the others; it becomes the one on screen.
+    pub fn new_page(&mut self) {
+        if self.pages.is_empty() {
+            self.pages.push(PageData::default());
+        }
+        let live = self.park();
+        self.pages[self.cur] = live;
+        self.pages.push(PageData::default());
+        self.cur = self.pages.len() - 1;
+        self.show(PageData::default());
+    }
+
+    /// The drawing and pictures of paper `i` (on screen or waiting).
+    pub fn page(&self, i: usize) -> (&[Arc<Stroke>], &[Arc<Picture>]) {
+        if i == self.cur || self.pages.is_empty() {
+            (&self.strokes, &self.pictures)
+        } else {
+            (&self.pages[i].strokes, &self.pages[i].pictures)
+        }
+    }
+
+    pub fn page_is_empty(&self, i: usize) -> bool {
+        let (s, p) = self.page(i);
+        s.is_empty() && p.is_empty()
+    }
+
+    pub fn all_empty(&self) -> bool {
+        (0..self.page_count()).all(|i| self.page_is_empty(i))
     }
 
     fn snap(&self) -> Snap {

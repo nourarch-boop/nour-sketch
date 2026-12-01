@@ -138,6 +138,18 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                 app.paste_file(Path::new(path), at)?;
             }
             "done" => app.click(Hit::PicDone),
+            "newpaper" => app.new_paper(),
+            "page" => app.go_page(arg.parse::<usize>().unwrap_or(1).saturating_sub(1)),
+            "savenow" => {
+                app.save_now();
+                println!("{}", app.status);
+            }
+            "arm" => app.arm(match arg {
+                "size" => 0,
+                "opacity" => 1,
+                "picture" => 2,
+                _ => 3,
+            }),
             "touch" => {
                 // touch:ID:start|move|end:X,Y — a finger on a touchscreen
                 let mut it = arg.splitn(3, ':');
@@ -200,7 +212,10 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                 println!("shot {arg}");
             }
             "print" => println!(
-                "tool={} ink=#{:06X} size={} opacity={} strokes={} pictures={} placing={} unsaved={} quit={} next={} zoom={:.2} origin={:.0},{:.0} query='{}'",
+                "papers={} paper={} knob={:?} tool={} ink=#{:06X} size={} opacity={} strokes={} pictures={} placing={} unsaved={} quit={} next={} zoom={:.2} origin={:.0},{:.0} query='{}'",
+                app.doc.page_count(),
+                app.doc.cur + 1,
+                app.knob_mode,
                 app.tool().name(),
                 app.ink,
                 app.sets[app.tool_idx].size,

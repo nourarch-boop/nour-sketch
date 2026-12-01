@@ -10,12 +10,22 @@ drawn by this app's own code. Saves JPG, PNG and TIFF at print resolution.
   on the knob points at the tool and glows in your ink colour. Tapping a
   satellite jumps straight to it. Order from 7 o'clock: Pencil, Marker, Eraser,
   Fineliner, Brush, Charcoal, Line, Shape, Lasso, Hand, Colour.
-- **Bottom row** = the chosen tool's settings, always in the same place.
-  Every number (Size, Opacity) can be changed four ways: **press on the value
-  and slide left / right**, **left click on it = one step down**, **right click =
-  one step up**, or the − / + buttons. The scroll wheel over a value works too.
-- **Colour** satellite: type a word (sky, concrete, sunset, brick…) or a code
-  (#2470E8) and pick a colour. Drawing while Colour is chosen uses the last pen.
+- **Bottom row** = the chosen tool's settings as buttons: **SIZE · OPACITY · INK**
+  (no − / +). **Press one and turn the left knob** to change it: its face shows
+  the setting ("SIZE 4 px") and its scale changes (0.5–48 px, 5–100 %). For INK,
+  16 colours float round the left knob (the ink in use, recent inks and the main
+  colours, or what the search finds); turn to walk through them, the ink follows.
+  **Drawing on the sheet, pressing the knob, pressing the button again or Esc
+  gives the knob back to zoom.** Sliding left / right on a button still changes
+  the value; the scroll wheel over the left knob steps it.
+- **Colour** (satellite or INK button): type a word (sky, concrete, sunset,
+  brick…) or a code (#2470E8) in the search field; the colours round the left
+  knob change. Drawing while Colour is chosen uses the last pen.
+- **Papers**: "New paper" (top left, ⌘N) starts a fresh paper and keeps the
+  others; the numbered circles switch between them (a dot = has drawing). Each
+  paper has its own undo. With two or more papers each one carries its number in
+  a circle in its top-left corner (also in the saved picture), and saving files
+  them together as `…_R01.1.png`, `…_R01.2.png`, `…_R01.3.png`.
 - **Paste a picture** (screenshot): ⌘V, the picture button in the top bar, or
   drop a picture file on the window. It lies **under the ink** (the eraser only
   removes ink). While it is framed: drag to move, corners to resize (keeps its
@@ -39,7 +49,7 @@ drawn by this app's own code. Saves JPG, PNG and TIFF at print resolution.
   marks Fit; pressing the knob fits the whole sheet; scrolling on it zooms.
 - Top bar: sheet A4 / A3, landscape / portrait, four papers (sketch white,
   tracing, kraft, blueprint), Light / Photoshop look, paste picture, undo, redo,
-  **Clear sheet** (⌘N; ⌘Z brings it back), export.
+  **Clear sheet** (clears the paper on screen, ⌘⌫; ⌘Z brings it back), export.
 - **Every start is a fresh, empty sheet.** Only the paper, sheet size and
   orientation carry over. Settings: `~/Library/Application Support/Nour Sketch/`.
 

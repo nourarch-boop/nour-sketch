@@ -44,9 +44,7 @@ pub enum Hit {
     Size(SheetSize),
     Portrait(bool),
     Sat(usize),
-    Step(u8, i32),
     Value(u8),
-    InkPill,
     Chip(usize),
     Field,
     Fmt(usize),
@@ -55,6 +53,8 @@ pub enum Hit {
     Paste,
     PicDone,
     PicRemove,
+    Page(usize),
+    NewPaper,
     Folder,
     DlgSave,
     DlgDiscard,
@@ -71,8 +71,8 @@ pub struct ToolSet {
 enum Drag {
     None,
     Knob { c: (f32, f32), last: f32, total: f32 },
-    /// Turning the zoom knob on the left.
-    Zoom { c: (f32, f32), last: f32, total: f32 },
+    /// Turning the knob on the left; `val` follows the setting smoothly while turning.
+    Zoom { c: (f32, f32), last: f32, total: f32, val: f32 },
     Draw,
     Pan,
     Lasso,
@@ -90,6 +90,20 @@ pub enum Request {
     /// Ask for a folder to save into (the window code shows the system folder picker).
     PickFolder,
 }
+
+/// What the knob on the left controls: zoom normally, or for a moment the setting
+/// pressed in the bottom row (size, opacity, colour, a picture's opacity).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KnobMode {
+    Zoom,
+    Size,
+    Opacity,
+    Colour,
+    PicOpacity,
+}
+
+const RING_N: usize = 16;
+const RING_STEP: f32 = 18.0;
 
 /// Finger touches (touchscreens such as the Asus Flow Z13). The pen arrives as a
 /// pointer and draws; fingers move, zoom, undo and press the controls.
@@ -218,6 +232,8 @@ pub struct App {
     zoom_img: Option<(Pixmap, f32, f32)>,
     /// Zoom knob on the left: 0 = none, 1 = twin (same size as the Tool Knob), 2 = small.
     pub zoom_style: u8,
+    pub knob_mode: KnobMode,
+    recent: Vec<(String, u32)>,
     hits: Vec<(f32, f32, f32, f32, Hit)>,
     circles: Vec<(f32, f32, f32, Hit)>,
     hover: Option<Hit>,
@@ -271,6 +287,12 @@ fn rgba_to_pixmap(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
 /// The next file name in Nour's filing style for `dir`: YYYY.MM.DD_HH.MM_R<NN>.ext,
 /// where NN is one more than the highest R already in the folder (any extension).
 pub fn next_name_in(dir: &FsPath, ext: &str) -> String {
+    next_names_in(dir, ext, 1).remove(0)
+}
+
+/// Names for `pages` papers saved together: one revision number for the set and the
+/// paper after a dot (…_R01.1.png, …_R01.2.png); a single paper keeps …_R01.png.
+pub fn next_names_in(dir: &FsPath, ext: &str, pages: usize) -> Vec<String> {
     let mut top = 0u32;
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
@@ -283,9 +305,13 @@ pub fn next_name_in(dir: &FsPath, ext: &str) -> String {
     let stamp = chrono::Local::now().format("%Y.%m.%d_%H.%M");
     let mut n = top + 1;
     loop {
-        let name = format!("{}_R{:02}.{}", stamp, n, ext);
-        if !dir.join(&name).exists() {
-            return name;
+        let names: Vec<String> = if pages <= 1 {
+            vec![format!("{}_R{:02}.{}", stamp, n, ext)]
+        } else {
+            (1..=pages).map(|i| format!("{}_R{:02}.{}.{}", stamp, n, i, ext)).collect()
+        };
+        if names.iter().all(|nm| !dir.join(nm).exists()) {
+            return names;
         }
         n += 1;
     }
@@ -435,6 +461,8 @@ impl App {
             knob_img: None,
             zoom_img: None,
             zoom_style: 1,
+            knob_mode: KnobMode::Zoom,
+            recent: vec![],
             hits: vec![],
             circles: vec![],
             hover: None,
@@ -537,8 +565,115 @@ impl App {
         (((self.knob_ang - BASE) / STEP).round() as i32).clamp(0, 10) as usize
     }
 
+    /// Typing goes to the colour search while the Colour setting is armed.
     fn colour_mode(&self) -> bool {
-        self.tool() == Tool::Colour && !self.export_mode
+        (self.tool() == Tool::Colour || self.knob_mode == KnobMode::Colour) && !self.export_mode
+    }
+
+    /// Which bottom-row setting the left knob is holding (0 size, 1 opacity, 2 picture opacity, 3 colour).
+    fn armed_k(&self) -> Option<u8> {
+        match self.knob_mode {
+            KnobMode::Zoom => None,
+            KnobMode::Size => Some(0),
+            KnobMode::Opacity => Some(1),
+            KnobMode::PicOpacity => Some(2),
+            KnobMode::Colour => Some(3),
+        }
+    }
+
+    /// Pressing a setting in the bottom row hands it to the left knob; pressing it again gives zoom back.
+    pub fn arm(&mut self, k: u8) {
+        let m = match k {
+            0 => KnobMode::Size,
+            1 => KnobMode::Opacity,
+            2 => KnobMode::PicOpacity,
+            _ => KnobMode::Colour,
+        };
+        self.knob_mode = if self.knob_mode == m { KnobMode::Zoom } else { m };
+        if self.knob_mode == KnobMode::Colour {
+            self.refresh_chips();
+        }
+        self.dirty = true;
+    }
+
+    pub fn knob_to_zoom(&mut self) {
+        if self.knob_mode != KnobMode::Zoom {
+            self.knob_mode = KnobMode::Zoom;
+            self.save_settings();
+            self.dirty = true;
+        }
+    }
+
+    /// The setting's value as the knob sees it (a smooth number while turning).
+    fn knob_value(&self) -> f32 {
+        match self.knob_mode {
+            KnobMode::Zoom => self.zoom,
+            KnobMode::Size => self.sets[self.tool_idx].size,
+            KnobMode::Opacity => self.sets[self.tool_idx].opacity as f32,
+            KnobMode::PicOpacity => self.value_of(2),
+            KnobMode::Colour => self.chips.iter().position(|c| c.1 == self.ink).unwrap_or(0) as f32,
+        }
+    }
+
+    /// Where the left knob's dot points for the current setting (225° … 495°, like a volume knob).
+    fn knob_angle(&self) -> f32 {
+        match self.knob_mode {
+            KnobMode::Zoom => Self::zoom_angle(self.zoom),
+            KnobMode::Size => Self::size_angle(self.sets[self.tool_idx].size),
+            KnobMode::Opacity => Self::pct_angle(self.sets[self.tool_idx].opacity as f32),
+            KnobMode::PicOpacity => Self::pct_angle(self.value_of(2)),
+            KnobMode::Colour => 225.0 + RING_STEP * self.knob_value(),
+        }
+    }
+
+    fn size_angle(v: f32) -> f32 {
+        225.0 + 270.0 * ((v / 0.5).ln() / 96f32.ln()).clamp(0.0, 1.0)
+    }
+
+    fn pct_angle(v: f32) -> f32 {
+        225.0 + 270.0 * ((v - 5.0) / 95.0).clamp(0.0, 1.0)
+    }
+
+    /// Turning the left knob by `d` degrees; `val` is the smooth value carried by the drag.
+    fn knob_turn(&mut self, d: f32, val: f32) -> f32 {
+        match self.knob_mode {
+            KnobMode::Zoom => {
+                self.zoom_centre((ZMAX / ZMIN).powf(d / 270.0));
+                val
+            }
+            KnobMode::Size => {
+                let v = (val * 96f32.powf(d / 270.0)).clamp(0.5, 48.0);
+                let i = self.tool_idx;
+                self.sets[i].size = if v < 10.0 { (v * 2.0).round() / 2.0 } else { v.round() };
+                self.dirty = true;
+                v
+            }
+            KnobMode::Opacity => {
+                let v = (val + d * 95.0 / 270.0).clamp(5.0, 100.0);
+                let i = self.tool_idx;
+                self.sets[i].opacity = v.round() as u32;
+                self.dirty = true;
+                v
+            }
+            KnobMode::PicOpacity => {
+                let v = (val + d * 90.0 / 270.0).clamp(10.0, 100.0);
+                self.set_pic_opacity(v.round());
+                v
+            }
+            KnobMode::Colour => {
+                let n = self.chips.len().min(RING_N);
+                if n == 0 {
+                    return val;
+                }
+                let v = (val + d / RING_STEP).clamp(-0.4, n as f32 - 0.6);
+                let i = (v.round() as usize).min(n - 1);
+                if self.chips[i].1 != self.ink {
+                    let (name, c) = self.chips[i].clone();
+                    self.set_ink(c, &name);
+                }
+                v
+            }
+        }
     }
 
     // ------------------------------------------------------------------ tools and ink
@@ -557,6 +692,10 @@ impl App {
         }
         self.export_mode = false;
         self.placing = None;
+        self.knob_mode = if t == Tool::Colour { KnobMode::Colour } else { KnobMode::Zoom };
+        if t == Tool::Colour {
+            self.refresh_chips();
+        }
         if t != Tool::Lasso {
             self.clear_sel();
         }
@@ -607,6 +746,10 @@ impl App {
     pub fn set_ink(&mut self, rgb: u32, name: &str) {
         self.ink = rgb & 0xffffff;
         self.ink_name = name.to_string();
+        // remembered for the colour ring (not reordered while the ring is in use)
+        self.recent.retain(|r| r.1 != self.ink);
+        self.recent.insert(0, (self.ink_name.clone(), self.ink));
+        self.recent.truncate(4);
         self.dirty = true;
         self.save_settings();
     }
@@ -617,15 +760,27 @@ impl App {
         self.dirty = true;
     }
 
+    /// The colours floating round the left knob: what the search finds, or with no
+    /// search the ink in use, recent inks and the main colours.
     fn refresh_chips(&mut self) {
-        self.chips = if self.query.trim().is_empty() {
-            colours::MAIN.iter().map(|(n, h)| (n.to_string(), *h)).collect()
+        let mut v: Vec<(String, u32)> = if self.query.trim().is_empty() {
+            let mut v = vec![(self.ink_name.clone(), self.ink)];
+            v.extend(self.recent.iter().cloned());
+            v.extend(colours::MAIN.iter().map(|(n, h)| (n.to_string(), *h)));
+            v
         } else {
             colours::suggestions(&self.query)
         };
+        let mut seen = std::collections::HashSet::new();
+        v.retain(|c| seen.insert(c.1));
+        v.truncate(RING_N);
+        self.chips = v;
     }
 
     fn value_of(&self, k: u8) -> f32 {
+        if k == 3 {
+            return 0.0;
+        }
         if k == 2 {
             return self.placing.and_then(|id| self.doc.picture(id)).map_or(100.0, |p| (p.opacity * 100.0).round());
         }
@@ -639,6 +794,15 @@ impl App {
 
     /// One step with the − / + buttons, a click on the value or the scroll wheel.
     pub fn adjust(&mut self, k: u8, d: i32) {
+        if k == 3 {
+            let n = self.chips.len();
+            if n > 0 {
+                let i = self.chips.iter().position(|c| c.1 == self.ink).map_or(0, |i| (i as i32 + d).clamp(0, n as i32 - 1) as usize);
+                let (name, c) = self.chips[i].clone();
+                self.set_ink(c, &name);
+            }
+            return;
+        }
         if k == 2 {
             let v = self.value_of(2) as u32;
             let next = if d > 0 { (v / 10 + 1) * 10 } else { v.saturating_sub(1) / 10 * 10 };
@@ -665,6 +829,9 @@ impl App {
 
     /// Sliding on a value: about 1 px of size per 8 points, 1 % of opacity per 3 points.
     fn scrub(&mut self, k: u8, v0: f32, dx: f32) {
+        if k == 3 {
+            return;
+        }
         if k == 2 {
             self.set_pic_opacity((v0 + dx / 3.0).round().clamp(10.0, 100.0));
             return;
@@ -733,9 +900,7 @@ impl App {
                 }
             }
             Hit::Sat(i) => self.select(i),
-            Hit::Step(k, d) => self.adjust(k, d),
             Hit::Value(_) => {}
-            Hit::InkPill => self.select(Tool::Colour.index()),
             Hit::Chip(i) => {
                 if let Some((n, c)) = self.chips.get(i).cloned() {
                     self.set_ink(c, &n);
@@ -770,6 +935,8 @@ impl App {
                 self.placing = None;
                 self.status = "Picture placed. Draw on it; the eraser only removes ink.".into();
             }
+            Hit::Page(i) => self.go_page(i),
+            Hit::NewPaper => self.new_paper(),
             Hit::PicRemove => {
                 if let Some(id) = self.placing.take() {
                     let pics = self.doc.pictures.iter().filter(|p| p.id != id).cloned().collect();
@@ -988,7 +1155,7 @@ impl App {
         }
         if let Some(((zx, zy), zr, _)) = self.zoom_geom() {
             if dist(x, y, zx, zy) <= zr {
-                self.drag = Drag::Zoom { c: (zx, zy), last: ang(x, y, zx, zy), total: 0.0 };
+                self.drag = Drag::Zoom { c: (zx, zy), last: ang(x, y, zx, zy), total: 0.0, val: self.knob_value() };
                 return;
             }
         }
@@ -1086,6 +1253,10 @@ impl App {
 
     fn canvas_down(&mut self, x: f32, y: f32) {
         let t = if self.space { Tool::Hand } else { self.tool() };
+        if t != Tool::Hand {
+            // back to sketching: the left knob goes back to zoom
+            self.knob_to_zoom();
+        }
         match t {
             Tool::Hand => self.drag = Drag::Pan,
             Tool::Lasso => {
@@ -1116,7 +1287,7 @@ impl App {
         let (px, py) = self.ptr;
         self.ptr = (x, y);
         match self.drag {
-            Drag::Zoom { c, last, total } => {
+            Drag::Zoom { c, last, total, val } => {
                 let a = ang(x, y, c.0, c.1);
                 let mut d = a - last;
                 if d > 180.0 {
@@ -1125,10 +1296,9 @@ impl App {
                 if d < -180.0 {
                     d += 360.0;
                 }
-                self.drag = Drag::Zoom { c, last: a, total: total + d };
-                // the whole 270° of turn spans 10 % … 800 %
-                let f = (ZMAX / ZMIN).powf(d / 270.0);
-                self.zoom_centre(f);
+                // 270° of turn covers the whole scale (zoom 10–800 %, size, opacity, the colour ring)
+                let v = self.knob_turn(d, val);
+                self.drag = Drag::Zoom { c, last: a, total: total + d, val: v };
             }
             Drag::Knob { c, last, total } => {
                 let a = ang(x, y, c.0, c.1);
@@ -1248,9 +1418,15 @@ impl App {
         self.dirty = true;
         match drag {
             Drag::Zoom { total, .. } => {
-                // a press without turning fits the whole sheet
                 if total.abs() < 3.0 {
-                    self.fit();
+                    // a press without turning: back to zoom, or (already zoom) fit the whole sheet
+                    if self.knob_mode != KnobMode::Zoom {
+                        self.knob_to_zoom();
+                    } else {
+                        self.fit();
+                    }
+                } else if self.knob_mode != KnobMode::Zoom {
+                    self.save_settings();
                 }
             }
             Drag::Knob { total, .. } => {
@@ -1316,8 +1492,8 @@ impl App {
             }
             Drag::Scrub { k, moved, .. } => {
                 if !moved {
-                    // a plain left click on a value goes one step down
-                    self.adjust(k, -1);
+                    // a press on a setting hands it to the left knob (press again: zoom)
+                    self.arm(k);
                 } else {
                     self.save_settings();
                 }
@@ -1339,9 +1515,12 @@ impl App {
             if dist(x, y, zx, zy) <= zr + 30.0 {
                 self.wheel_acc += if pixels { dy } else { dy * 36.0 };
                 if self.wheel_acc.abs() >= 24.0 {
-                    let f = if self.wheel_acc < 0.0 { 1.12 } else { 1.0 / 1.12 };
+                    let up = self.wheel_acc < 0.0;
                     self.wheel_acc = 0.0;
-                    self.zoom_centre(f);
+                    match self.armed_k() {
+                        None => self.zoom_centre(if up { 1.12 } else { 1.0 / 1.12 }),
+                        Some(k) => self.adjust(k, if up { 1 } else { -1 }),
+                    }
                 }
                 return;
             }
@@ -1554,7 +1733,7 @@ impl App {
         match k {
             Key::Char(c) if self.cmd => match c.to_ascii_lowercase() {
                 'v' => self.request = Some(Request::Paste),
-                'n' => self.click(Hit::NewSheet),
+                'n' => self.new_paper(),
                 'q' | 'w' => {
                     if self.begin_close() {
                         self.quit_now = true;
@@ -1574,6 +1753,7 @@ impl App {
             },
             Key::Left | Key::Down => self.step(-1),
             Key::Right | Key::Up => self.step(1),
+            Key::Backspace if self.cmd => self.click(Hit::NewSheet),
             Key::Backspace => {
                 if colour {
                     self.query.pop();
@@ -1586,6 +1766,8 @@ impl App {
             Key::Escape => {
                 if self.export_mode {
                     self.export_mode = false;
+                } else if self.knob_mode != KnobMode::Zoom && self.query.is_empty() {
+                    self.knob_to_zoom();
                 } else if colour {
                     self.query.clear();
                     self.refresh_chips();
@@ -1782,6 +1964,9 @@ impl App {
         if let Some(c) = &self.pic_cache {
             pm.draw_pixmap(0, 0, c.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
+        if self.doc.page_count() > 1 {
+            self.draw_badge(pm, self.doc.cur + 1, self.ox * s, self.oy * s, self.zoom * s);
+        }
         if let Some(c) = &self.ink_cache {
             pm.draw_pixmap(0, 0, c.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
@@ -1825,6 +2010,7 @@ impl App {
         self.hits.clear();
         self.circles.clear();
         self.draw_top(pm, &p);
+        self.draw_papers(pm, &p);
         self.draw_strip(pm, &p);
         self.draw_knob(pm, &p);
         self.draw_zoom_knob(pm, &p);
@@ -1948,7 +2134,8 @@ impl App {
             Some(Hit::Paste) => Some(key("Paste picture  ⌘V", "Paste picture  Ctrl+V")),
             Some(Hit::Undo) => Some(key("Undo  ⌘Z · two-finger tap", "Undo  Ctrl+Z · two-finger tap")),
             Some(Hit::Redo) => Some(key("Redo  ⇧⌘Z", "Redo  Ctrl+Shift+Z")),
-            Some(Hit::NewSheet) => Some(key("Clears drawing and pictures  ⌘N · ⌘Z brings them back", "Clears drawing and pictures  Ctrl+N · Ctrl+Z brings them back")),
+            Some(Hit::NewSheet) => Some(key("Clears this paper  ⌘⌫ · ⌘Z brings it back", "Clears this paper  Ctrl+Backspace · Ctrl+Z brings it back")),
+            Some(Hit::NewPaper) => Some(key("A fresh paper; the others are kept  ⌘N", "A fresh paper; the others are kept  Ctrl+N")),
             Some(Hit::Export) => Some(key("Export and save  ⌘S", "Export and save  Ctrl+S")),
             _ => None,
         };
@@ -1961,51 +2148,88 @@ impl App {
         }
     }
 
-    /// `label  −  value  +` — the value itself can be slid left or right.
-    fn stepper(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, cy: f32, label: &str, k: u8, value: &str) -> f32 {
+    /// A setting button in the bottom row: label and value, no − / +. Pressing it hands
+    /// the setting to the left knob (filled while it does); sliding on it still works.
+    #[allow(clippy::too_many_arguments)]
+    fn chip(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, cy: f32, label: &str, value: &str, k: u8, swatch: Option<u32>) -> f32 {
         let s = self.scale;
-        let start = x;
-        let mut x = x + self.label(pm, p, x, cy + 3.6, label) + 9.0;
-        for (d, glyph) in [(-1, "−"), (1, "+")] {
-            if d == 1 {
-                // the value between the buttons
-                let vw = 58.0;
-                let hov = matches!(self.hover, Some(Hit::Value(kk)) if kk == k) || matches!(self.drag, Drag::Scrub { k: kk, .. } if kk == k);
-                if hov {
-                    fill_rrect(pm, s, x + 2.0, cy - 13.0, vw - 4.0, 26.0, 8.0, color(p.inset, 0.7));
-                    // small arrows hint that it slides
-                    self.fonts.draw(pm, "‹", x + 6.0, cy + 4.5, 13.0, Weight::Regular, p.muted, 1.0, 0.0, s);
-                    self.fonts.draw(pm, "›", x + vw - 11.0, cy + 4.5, 13.0, Weight::Regular, p.muted, 1.0, 0.0, s);
-                }
-                self.fonts.draw_c(pm, value, x + vw / 2.0, cy + 4.4, 12.5, Weight::Regular, p.text, 1.0, 0.0, s);
-                self.hits.push((x, cy - 15.0, vw, 30.0, Hit::Value(k)));
-                x += vw;
-            }
-            fill_rrect(pm, s, x, cy - 14.0, 28.0, 28.0, 9.0, color(p.inset, 1.0));
-            self.fonts.draw_c(pm, glyph, x + 14.0, cy + 5.0, 15.0, Weight::Regular, p.text, 1.0, 0.0, s);
-            self.hits.push((x, cy - 14.0, 28.0, 28.0, Hit::Step(k, d)));
-            x += 30.0;
+        let armed = self.armed_k() == Some(k);
+        let lw = self.fonts.measure(label, 10.0, Weight::Bold, 0.14);
+        let vw = self.fonts.measure(value, 12.5, Weight::Regular, 0.0);
+        let sw = if swatch.is_some() { 26.0 } else { 0.0 };
+        let w = 14.0 + sw + lw + 9.0 + vw + 14.0;
+        let hov = self.hover == Some(Hit::Value(k)) || matches!(self.drag, Drag::Scrub { k: kk, .. } if kk == k);
+        fill_rrect(pm, s, x, cy - 16.0, w, 32.0, 12.0, color(if armed { p.sel } else { p.panel }, 1.0));
+        stroke_rrect(pm, s, x + 0.6, cy - 15.4, w - 1.2, 30.8, 11.5, color(if armed || hov { p.sel } else { p.border }, 1.0), 1.2);
+        let mut tx = x + 14.0;
+        if let Some(c) = swatch {
+            fill_circle(pm, s, tx + 9.0, cy, 9.0, color(c, 1.0));
+            stroke_circle(pm, s, tx + 9.0, cy, 9.0, color(if armed { 0xffffff } else { 0 }, if armed { 0.9 } else { 0.18 }), 1.2);
+            tx += sw;
         }
-        x - start
-    }
-
-    fn ink_pill(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, cy: f32) -> f32 {
-        let s = self.scale;
-        let t1 = "Ink color…";
-        let hex = format!("#{:06X}", self.ink);
-        let w = 31.0 + self.fonts.measure(t1, 12.0, Weight::Regular, 0.0) + 8.0 + self.fonts.measure(&hex, 11.0, Weight::Regular, 0.0) + 11.0;
-        fill_rrect(pm, s, x, cy - 14.0, w, 28.0, 14.0, color(p.panel, 1.0));
-        let edge = if self.hover == Some(Hit::InkPill) { p.sel } else { p.border };
-        stroke_rrect(pm, s, x + 0.6, cy - 13.4, w - 1.2, 26.8, 13.4, color(edge, 1.0), 1.2);
-        fill_circle(pm, s, x + 14.0, cy, 10.0, color(self.ink, 1.0));
-        stroke_circle(pm, s, x + 14.0, cy, 10.0, color(0, 0.18), 1.0);
-        let tw = self.fonts.draw(pm, t1, x + 31.0, cy + 4.2, 12.0, Weight::Regular, p.text, 1.0, 0.0, s);
-        self.fonts.draw(pm, &hex, x + 31.0 + tw + 8.0, cy + 4.0, 11.0, Weight::Regular, p.muted, 1.0, 0.0, s);
-        self.hits.push((x, cy - 14.0, w, 28.0, Hit::InkPill));
+        self.fonts.draw(pm, label, tx, cy + 3.6, 10.0, Weight::Bold, if armed { p.sel_fg } else { p.muted }, 1.0, 0.14, s);
+        tx += lw + 9.0;
+        self.fonts.draw(pm, value, tx, cy + 4.4, 12.5, Weight::Regular, if armed { p.sel_fg } else { p.text }, 1.0, 0.0, s);
+        self.hits.push((x, cy - 16.0, w, 32.0, Hit::Value(k)));
         w
     }
 
-    /// A quiet button: white with a hairline (on bars), the plain-words partner of the card button.
+    /// The colour search field (shown while the Colour setting is armed).
+    fn search_field(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, cy: f32, fw: f32) -> f32 {
+        let s = self.scale;
+        let base = cy + 4.2;
+        fill_rrect(pm, s, x, cy - 16.0, fw, 32.0, 11.0, color(p.inset, 1.0));
+        stroke_rrect(pm, s, x + 0.6, cy - 15.4, fw - 1.2, 30.8, 10.5, color(p.sel, 1.0), 1.2);
+        if self.query.is_empty() {
+            self.fonts.draw(pm, "Search a colour: sky, concrete… or #code", x + 11.0, base, 12.5, Weight::Regular, p.muted, 1.0, 0.0, s);
+            fill_rect(pm, s, x + 10.0, cy - 8.0, 1.3, 16.0, color(p.text, 1.0));
+        } else {
+            let tw = self.fonts.draw(pm, &self.query, x + 11.0, base, 12.5, Weight::Regular, p.text, 1.0, 0.0, s);
+            fill_rect(pm, s, x + 12.0 + tw, cy - 8.0, 1.3, 16.0, color(p.text, 1.0));
+        }
+        self.hits.push((x, cy - 16.0, fw, 32.0, Hit::Field));
+        fw
+    }
+
+    /// The papers of this session as numbered circles, and "New paper", at the top left of the work area.
+    fn draw_papers(&mut self, pm: &mut PixmapMut, p: &Pal) {
+        let s = self.scale;
+        let n = self.doc.page_count();
+        let x0 = self.fit_area().0 + 16.0;
+        let y = TB + 12.0;
+        let h = 40.0;
+        let lw = self.fonts.measure("PAPER", 10.0, Weight::Bold, 0.14);
+        let bw = 32.0 + self.fonts.measure("New paper", 12.5, Weight::Regular, 0.0) + 14.0;
+        let w = 14.0 + lw + 12.0 + n as f32 * 34.0 + 6.0 + bw + 6.0;
+        fill_rrect(pm, s, x0 - 1.0, y + 2.0, w + 2.0, h + 1.0, 14.0, color(0, p.shadow * 0.6));
+        fill_rrect(pm, s, x0, y, w, h, 14.0, color(p.panel, 1.0));
+        stroke_rrect(pm, s, x0 + 0.5, y + 0.5, w - 1.0, h - 1.0, 14.0, color(p.border, 1.0), 1.0);
+        let cy = y + h / 2.0;
+        let mut x = x0 + 14.0;
+        x += self.fonts.draw(pm, "PAPER", x, cy + 3.6, 10.0, Weight::Bold, p.muted, 1.0, 0.14, s) + 12.0;
+        for i in 0..n {
+            let cx = x + 15.0;
+            let on = i == self.doc.cur;
+            let hov = self.hover == Some(Hit::Page(i));
+            fill_circle(pm, s, cx, cy, 14.0, color(if on { p.sel } else { p.panel }, 1.0));
+            stroke_circle(pm, s, cx, cy, 13.4, color(if on || hov { p.sel } else { p.border }, 1.0), 1.2);
+            // a small dot under the number when that paper has drawing on it
+            if !self.doc.page_is_empty(i) {
+                fill_circle(pm, s, cx, cy + 9.5, 1.6, color(if on { p.sel_fg } else { p.muted }, 1.0));
+            }
+            self.fonts.draw_c(pm, &(i + 1).to_string(), cx, cy + 4.2, 12.5, Weight::Bold, if on { p.sel_fg } else { p.text }, 1.0, 0.0, s);
+            self.circles.push((cx, cy, 15.0, Hit::Page(i)));
+            x += 34.0;
+        }
+        x += 6.0;
+        let hov = self.hover == Some(Hit::NewPaper);
+        fill_rrect(pm, s, x, cy - 15.0, bw, 30.0, 11.0, color(p.panel, 1.0));
+        stroke_rrect(pm, s, x + 0.6, cy - 14.4, bw - 1.2, 28.8, 10.5, color(if hov { p.sel } else { p.border }, 1.0), 1.2);
+        icons::draw(pm, "newsheet", x + 16.0, cy, 17.0, p.text, 1.0, s);
+        self.fonts.draw(pm, "New paper", x + 30.0, cy + 4.3, 12.5, Weight::Regular, p.text, 1.0, 0.0, s);
+        self.hits.push((x, cy - 15.0, bw, 30.0, Hit::NewPaper));
+    }
+
     fn quiet_btn(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, cy: f32, t: &str, hit: Hit) -> f32 {
         let s = self.scale;
         let w = self.fonts.measure(t, 12.5, Weight::Regular, 0.0) + 26.0;
@@ -2029,9 +2253,12 @@ impl App {
         fill_rrect(pm, s, x, y, dw, dh, 20.0, color(p.panel, 1.0));
         stroke_rrect(pm, s, x + 0.5, y + 0.5, dw - 1.0, dh - 1.0, 20.0, color(p.border, 1.0), 1.0);
         self.fonts.draw(pm, "NOUR SKETCH  ·  CLOSING", x + 28.0, y + 40.0, 10.5, Weight::Bold, p.muted, 1.0, 0.16, s);
-        self.fonts.draw(pm, "Save this sketch?", x + 28.0, y + 80.0, 30.0, Weight::Head, p.text, 1.0, 0.0, s);
-        let name = self.next_name();
-        self.fonts.draw(pm, &format!("It will be saved as {}", name), x + 28.0, y + 116.0, 13.5, Weight::Regular, p.text, 1.0, 0.0, s);
+        let n = self.doc.page_count();
+        let head = if n > 1 { format!("Save these {} papers?", n) } else { "Save this sketch?".to_string() };
+        self.fonts.draw(pm, &head, x + 28.0, y + 80.0, 30.0, Weight::Head, p.text, 1.0, 0.0, s);
+        let name = self.next_names_text();
+        let lead = if n > 1 { "They will be saved as" } else { "It will be saved as" };
+        self.fonts.draw(pm, &format!("{} {}", lead, name), x + 28.0, y + 116.0, 13.5, Weight::Regular, p.text, 1.0, 0.0, s);
         let place = self.fit_dir(&self.save_dir, dw - 56.0 - 140.0, 13.5);
         let tw = self.fonts.draw(pm, &format!("in {}", place), x + 28.0, y + 138.0, 13.5, Weight::Regular, p.text, 1.0, 0.0, s);
         // change the folder from here too
@@ -2077,7 +2304,7 @@ impl App {
             x += 26.0;
             x += self.fonts.draw(pm, "Picture", x, base, 13.0, Weight::Bold, p.text, 1.0, 0.0, s) + 22.0;
             let op = self.doc.picture(id).map_or(100.0, |q| (q.opacity * 100.0).round());
-            x += self.stepper(pm, p, x, cy, "OPACITY", 2, &format!("{} %", op)) + 18.0;
+            x += self.chip(pm, p, x, cy, "OPACITY", &format!("{} %", op), 2, None) + 18.0;
             x += self.fonts.draw(pm, "Drag to move, corners to resize. Then draw on it.", x, base, 12.5, Weight::Regular, p.muted, 1.0, 0.0, s) + 18.0;
             x += self.quiet_btn(pm, p, x, cy, "Remove", Hit::PicRemove) + 8.0;
             self.card_btn(pm, p, x, cy, "Done", Hit::PicDone);
@@ -2112,65 +2339,35 @@ impl App {
         x += 26.0;
         x += self.fonts.draw(pm, t.name(), x, base, 13.0, Weight::Bold, p.text, 1.0, 0.0, s) + 22.0;
 
-        match t {
-            Tool::Colour => {
-                let fw = 250.0;
-                fill_rrect(pm, s, x, cy - 16.0, fw, 32.0, 11.0, color(p.inset, 1.0));
-                stroke_rrect(pm, s, x + 0.6, cy - 15.4, fw - 1.2, 30.8, 10.5, color(p.sel, 1.0), 1.2);
-                if self.query.is_empty() {
-                    self.fonts.draw(pm, "Type a word: sky, concrete… or #code", x + 11.0, base - 0.2, 12.5, Weight::Regular, p.muted, 1.0, 0.0, s);
-                    fill_rect(pm, s, x + 10.0, cy - 8.0, 1.3, 16.0, color(p.text, 1.0));
-                } else {
-                    let tw = self.fonts.draw(pm, &self.query, x + 11.0, base - 0.2, 12.5, Weight::Regular, p.text, 1.0, 0.0, s);
-                    fill_rect(pm, s, x + 12.0 + tw, cy - 8.0, 1.3, 16.0, color(p.text, 1.0));
-                }
-                self.hits.push((x, cy - 16.0, fw, 32.0, Hit::Field));
-                x += fw + 16.0;
-                let hint = match self.hover {
-                    Some(Hit::Chip(i)) => self.chips.get(i).map(|(n, c)| format!("{}  #{:06X}", n, c)).unwrap_or_default(),
-                    _ => format!("{} · then draw with {}", self.ink_name, Tool::ALL[self.last_draw].name()),
-                };
-                let hint_w = self.fonts.measure(&hint, 12.0, Weight::Regular, 0.0);
-                let room = w - 18.0 - hint_w - 16.0 - x;
-                if self.chips.is_empty() {
-                    let msg = format!("Nothing for “{}”. Try sky, concrete or #2470E8.", self.query.trim());
-                    self.fonts.draw(pm, &msg, x, base, 12.0, Weight::Regular, p.muted, 1.0, 0.0, s);
-                } else {
-                    let n = ((room + 6.0) / 30.0).floor().max(0.0) as usize;
-                    let chips: Vec<(String, u32)> = self.chips.iter().take(n).cloned().collect();
-                    for (i, (_, c)) in chips.iter().enumerate() {
-                        let ccx = x + 12.0 + i as f32 * 30.0;
-                        if *c == self.ink {
-                            stroke_circle(pm, s, ccx, cy, 15.0, color(p.text, 1.0), 1.6);
-                        }
-                        let rr = if self.hover == Some(Hit::Chip(i)) { 13.0 } else { 12.0 };
-                        fill_circle(pm, s, ccx, cy, rr, color(*c, 1.0));
-                        stroke_circle(pm, s, ccx, cy, rr, color(0, 0.18), 1.0);
-                        self.circles.push((ccx, cy, 13.5, Hit::Chip(i)));
-                    }
-                }
-                self.fonts.draw(pm, &hint, w - 18.0 - hint_w, base, 12.0, Weight::Regular, p.muted, 1.0, 0.0, s);
-                return;
+        // settings as buttons: press one and turn the left knob
+        let st = self.sets[self.tool_idx];
+        if t.draws() {
+            x += self.chip(pm, p, x, cy, "SIZE", &fmt_size(st.size), 0, None) + 8.0;
+            if t.has_opacity() {
+                x += self.chip(pm, p, x, cy, "OPACITY", &format!("{} %", st.opacity), 1, None) + 8.0;
             }
-            Tool::Lasso | Tool::Hand => {
-                let hint = if t == Tool::Lasso {
-                    "Draw round strokes to select them, then drag to move. Delete removes."
-                } else {
-                    key("Drag to move the sheet. Pinch or ⌘ scroll to zoom, ⌘0 fits the sheet.", "Drag to move the sheet. Pinch or Ctrl + scroll to zoom, Ctrl+0 fits the sheet.")
-                };
-                x += self.fonts.draw(pm, hint, x, base, 12.5, Weight::Regular, p.muted, 1.0, 0.0, s) + 18.0;
-                x += self.ink_pill(pm, p, x, cy) + 16.0;
+        }
+        if t != Tool::Eraser {
+            let name = self.ink_name.clone();
+            x += self.chip(pm, p, x, cy, "INK", &name, 3, Some(self.ink)) + 12.0;
+        }
+        if self.colour_mode() {
+            x += self.search_field(pm, p, x, cy, 270.0) + 14.0;
+            if self.chips.is_empty() {
+                let msg = format!("Nothing for “{}”.", self.query.trim());
+                x += self.fonts.draw(pm, &msg, x, base, 12.0, Weight::Regular, p.muted, 1.0, 0.0, s) + 14.0;
             }
-            _ => {
-                let st = self.sets[self.tool_idx];
-                x += self.stepper(pm, p, x, cy, "SIZE", 0, &fmt_size(st.size)) + 16.0;
-                if t.has_opacity() {
-                    x += self.stepper(pm, p, x, cy, "OPACITY", 1, &format!("{} %", st.opacity)) + 16.0;
-                }
-                if t != Tool::Eraser {
-                    x += self.ink_pill(pm, p, x, cy) + 16.0;
-                }
-            }
+        }
+        let hint = match (self.armed_k(), t) {
+            (Some(3), _) => "Turn the left knob to pick a colour · draw or press the knob for zoom".to_string(),
+            (Some(_), _) => "Turn the left knob · draw or press the knob to go back to zoom".to_string(),
+            (None, Tool::Lasso) => "Draw round strokes to select them, then drag to move.".to_string(),
+            (None, Tool::Hand) => key("Drag to move the sheet. ⌘0 fits the sheet.", "Drag to move the sheet. Ctrl+0 fits the sheet.").to_string(),
+            (None, _) => "Press a setting, then turn the left knob".to_string(),
+        };
+        let hw = self.fonts.measure(&hint, 12.0, Weight::Regular, 0.0);
+        if self.status.is_empty() && w - 18.0 - hw > x + 10.0 {
+            self.fonts.draw(pm, &hint, w - 18.0 - hw, base, 12.0, Weight::Regular, p.muted, 1.0, 0.0, s);
         }
         self.draw_status(pm, p, x, base);
     }
@@ -2214,71 +2411,89 @@ impl App {
         }
     }
 
-    /// The zoom knob: the same puck, a lens-style scale (10 … 800 %) and a FIT mark.
+    /// The knob on the left: zoom with a lens-style scale (10 … 800 %) and a Fit
+    /// mark, or for a moment the setting pressed in the bottom row: a size or opacity
+    /// scale, or a ring of colours floating round it.
     fn draw_zoom_knob(&mut self, pm: &mut PixmapMut, p: &Pal) {
         let Some(((cx, cy), r, _)) = self.zoom_geom() else { return };
         let s = self.scale;
         let small = r < KR;
+        let mode = self.knob_mode;
         let pt = |deg: f32, rr: f32| {
             let a = deg.to_radians();
             (cx + rr * a.sin(), cy - rr * a.cos())
         };
-        // scale: a faint arc, minor ticks, numbered major ticks
         let ring = r + if small { 6.0 } else { 8.0 };
-        let mut pb = PathBuilder::new();
-        for i in 0..=90 {
-            let (x, y) = pt(225.0 + 270.0 * i as f32 / 90.0, ring);
-            if i == 0 {
-                pb.move_to(x, y);
-            } else {
-                pb.line_to(x, y);
-            }
-        }
-        if let Some(path) = pb.finish() {
-            let st = SkStroke { width: 1.0, line_cap: LineCap::Round, ..Default::default() };
-            pm.stroke_path(&path, &solid(color(p.muted, 0.45)), &st, Transform::from_scale(s, s), None);
-        }
-        for i in 0..=36 {
-            let deg = 225.0 + 270.0 * i as f32 / 36.0;
-            let (x1, y1) = pt(deg, ring);
-            let (x2, y2) = pt(deg, ring + 3.5);
+        let line = |pm: &mut PixmapMut, a: (f32, f32), b: (f32, f32), w: f32, c: tiny_skia::Color| {
             let mut pb = PathBuilder::new();
-            pb.move_to(x1, y1);
-            pb.line_to(x2, y2);
+            pb.move_to(a.0, a.1);
+            pb.line_to(b.0, b.1);
             if let Some(path) = pb.finish() {
-                let st = SkStroke { width: 1.0, line_cap: LineCap::Round, ..Default::default() };
-                pm.stroke_path(&path, &solid(color(p.muted, 0.45)), &st, Transform::from_scale(s, s), None);
+                let st = SkStroke { width: w, line_cap: LineCap::Round, ..Default::default() };
+                pm.stroke_path(&path, &solid(c), &st, Transform::from_scale(s, s), None);
             }
-        }
-        let marks: &[(f32, &str)] = if small {
-            &[(0.1, "10"), (0.5, "50"), (1.0, "100"), (2.0, "200"), (8.0, "800")]
+        };
+        if mode == KnobMode::Colour {
+            // colours floating round the knob; the one in use is larger and ringed
+            let n = self.chips.len().min(RING_N);
+            let chips: Vec<(String, u32)> = self.chips.iter().take(n).cloned().collect();
+            for (i, (_, c)) in chips.iter().enumerate() {
+                let (x, y) = pt(225.0 + RING_STEP * i as f32, r + 40.0);
+                let on = *c == self.ink;
+                let hov = self.hover == Some(Hit::Chip(i));
+                let rr = if on { 16.0 } else if hov { 15.0 } else { 13.0 };
+                fill_circle(pm, s, x, y + 1.5, rr + 0.5, color(0, p.shadow * 0.9));
+                if on {
+                    stroke_circle(pm, s, x, y, rr + 4.0, color(p.text, 1.0), 1.6);
+                }
+                fill_circle(pm, s, x, y, rr, color(*c, 1.0));
+                stroke_circle(pm, s, x, y, rr, color(0, 0.18), 1.0);
+                self.circles.push((x, y, 16.0, Hit::Chip(i)));
+            }
         } else {
-            &[(0.1, "10"), (0.25, "25"), (0.5, "50"), (1.0, "100"), (2.0, "200"), (4.0, "400"), (8.0, "800")]
-        };
-        let fs = if small { 9.0 } else { 10.0 };
-        for (z, label) in marks {
-            let deg = Self::zoom_angle(*z);
-            let (x1, y1) = pt(deg, ring);
-            let (x2, y2) = pt(deg, ring + 8.0);
+            // scale: a faint arc, minor ticks, numbered major ticks
+            let armed = mode != KnobMode::Zoom;
+            let arc_c = if armed { color(p.sel, 0.9) } else { color(p.muted, 0.45) };
             let mut pb = PathBuilder::new();
-            pb.move_to(x1, y1);
-            pb.line_to(x2, y2);
-            if let Some(path) = pb.finish() {
-                let st = SkStroke { width: 1.4, line_cap: LineCap::Round, ..Default::default() };
-                pm.stroke_path(&path, &solid(color(p.muted, 0.9)), &st, Transform::from_scale(s, s), None);
+            for i in 0..=90 {
+                let (x, y) = pt(225.0 + 270.0 * i as f32 / 90.0, ring);
+                if i == 0 {
+                    pb.move_to(x, y);
+                } else {
+                    pb.line_to(x, y);
+                }
             }
-            let (lx, ly) = pt(deg, ring + if small { 17.0 } else { 20.0 });
-            self.fonts.draw_c(pm, label, lx, ly + fs * 0.36, fs, Weight::Regular, p.muted, 1.0, 0.0, s);
+            if let Some(path) = pb.finish() {
+                let st = SkStroke { width: if armed { 1.6 } else { 1.0 }, line_cap: LineCap::Round, ..Default::default() };
+                pm.stroke_path(&path, &solid(arc_c), &st, Transform::from_scale(s, s), None);
+            }
+            for i in 0..=36 {
+                let deg = 225.0 + 270.0 * i as f32 / 36.0;
+                line(pm, pt(deg, ring), pt(deg, ring + 3.5), 1.0, color(p.muted, 0.45));
+            }
+            let marks: Vec<(f32, &str)> = match mode {
+                KnobMode::Size => vec![(Self::size_angle(0.5), "0.5"), (Self::size_angle(1.0), "1"), (Self::size_angle(2.0), "2"), (Self::size_angle(4.0), "4"), (Self::size_angle(8.0), "8"), (Self::size_angle(16.0), "16"), (Self::size_angle(48.0), "48")],
+                KnobMode::Opacity | KnobMode::PicOpacity => vec![(Self::pct_angle(5.0), "5"), (Self::pct_angle(25.0), "25"), (Self::pct_angle(50.0), "50"), (Self::pct_angle(75.0), "75"), (Self::pct_angle(100.0), "100")],
+                _ if small => vec![(Self::zoom_angle(0.1), "10"), (Self::zoom_angle(0.5), "50"), (Self::zoom_angle(1.0), "100"), (Self::zoom_angle(2.0), "200"), (Self::zoom_angle(8.0), "800")],
+                _ => vec![(Self::zoom_angle(0.1), "10"), (Self::zoom_angle(0.25), "25"), (Self::zoom_angle(0.5), "50"), (Self::zoom_angle(1.0), "100"), (Self::zoom_angle(2.0), "200"), (Self::zoom_angle(4.0), "400"), (Self::zoom_angle(8.0), "800")],
+            };
+            let fs = if small { 9.0 } else { 10.0 };
+            for (deg, label) in &marks {
+                line(pm, pt(*deg, ring), pt(*deg, ring + 8.0), 1.4, color(p.muted, 0.9));
+                let (lx, ly) = pt(*deg, ring + if small { 17.0 } else { 20.0 });
+                self.fonts.draw_c(pm, label, lx, ly + fs * 0.36, fs, Weight::Regular, if armed { p.text } else { p.muted }, 1.0, 0.0, s);
+            }
+            if mode == KnobMode::Zoom {
+                // where "whole sheet" sits on the scale
+                let fz = {
+                    let (_, _, aw, ah) = self.fit_area();
+                    let (sw, sh) = self.doc.wh();
+                    ((aw - 64.0) / sw).min((ah - 64.0) / sh).clamp(ZMIN, ZMAX)
+                };
+                let (fx, fy) = pt(Self::zoom_angle(fz), ring - 4.5);
+                fill_circle(pm, s, fx, fy, 2.6, color(p.sel, 1.0));
+            }
         }
-        // where "whole sheet" sits on the scale
-        let fz = {
-            let (_, _, aw, ah) = self.fit_area();
-            let (sw, sh) = self.doc.wh();
-            ((aw - 64.0) / sw).min((ah - 64.0) / sh).clamp(ZMIN, ZMAX)
-        };
-        let fdeg = Self::zoom_angle(fz);
-        let (fx, fy) = pt(fdeg, ring - 4.5);
-        fill_circle(pm, s, fx, fy, 2.6, color(p.sel, 1.0));
         // the puck itself
         let stale = self.zoom_img.as_ref().is_none_or(|(_, sc, rr)| (*sc - s).abs() > 1e-3 || (*rr - r).abs() > 1e-3);
         if stale {
@@ -2290,13 +2505,33 @@ impl App {
             let py = ((cy - r - pad) * s).round() as i32;
             pm.draw_pixmap(px, py, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
-        knob::dot(pm, s, cx, cy, r, Self::zoom_angle(self.zoom), 0xdedede);
-        let pct = format!("{} %", (self.zoom * 100.0).round() as i32);
+        // ringed in the accent while it holds a setting from the bottom row
+        if mode != KnobMode::Zoom {
+            stroke_circle(pm, s, cx, cy, r + 2.0, color(p.sel, 1.0), 2.5);
+        }
+        let dot_c = if mode == KnobMode::Colour { self.ink } else { 0xdedede };
+        knob::dot(pm, s, cx, cy, r, self.knob_angle(), dot_c);
+        let st = self.sets[self.tool_idx];
+        let (title, value) = match mode {
+            KnobMode::Zoom => ("ZOOM".to_string(), format!("{} %", (self.zoom * 100.0).round() as i32)),
+            KnobMode::Size => ("SIZE".to_string(), fmt_size(st.size)),
+            KnobMode::Opacity => ("OPACITY".to_string(), format!("{} %", st.opacity)),
+            KnobMode::PicOpacity => ("PICTURE".to_string(), format!("{} %", self.value_of(2))),
+            KnobMode::Colour => ("COLOUR".to_string(), self.ink_name.clone()),
+        };
+        let mut value = value;
+        while value.chars().count() > 3 && self.fonts.measure(&value, 10.5, Weight::Regular, 0.0) > r * 1.3 {
+            value.pop();
+            if !value.ends_with('…') {
+                value.pop();
+                value.push('…');
+            }
+        }
         if small {
-            self.fonts.draw_c(pm, &pct, cx, cy + 5.0, 13.0, Weight::Bold, 0xf1f1f1, 1.0, 0.0, s);
+            self.fonts.draw_c(pm, &value, cx, cy + 5.0, 13.0, Weight::Bold, 0xf1f1f1, 1.0, 0.0, s);
         } else {
-            self.fonts.draw_c(pm, "ZOOM", cx, cy + 2.0, 11.5, Weight::Bold, 0xf1f1f1, 1.0, 0.2, s);
-            self.fonts.draw_c(pm, &pct, cx, cy + 19.0, 10.5, Weight::Regular, 0xffffff, 0.55, 0.0, s);
+            self.fonts.draw_c(pm, &title, cx, cy + 2.0, 11.5, Weight::Bold, 0xf1f1f1, 1.0, 0.2, s);
+            self.fonts.draw_c(pm, &value, cx, cy + 19.0, 10.5, Weight::Regular, 0xffffff, 0.6, 0.0, s);
         }
     }
 
@@ -2353,21 +2588,87 @@ impl App {
         next_name_in(&self.save_dir, FMTS[self.fmt])
     }
 
-    /// Saves the sheet into the save folder under the next filing name. Never overwrites.
+    /// The names the next save will use, one per paper.
+    pub fn next_names(&self) -> Vec<String> {
+        next_names_in(&self.save_dir, FMTS[self.fmt], self.doc.page_count())
+    }
+
+    /// How a set of names reads in one line: "…_R03.png" or "…_R03.1 – R03.3.png".
+    fn names_text(&self, names: &[String]) -> String {
+        if names.len() == 1 {
+            return names[0].clone();
+        }
+        let ext = FMTS[self.fmt];
+        let first = names[0].trim_end_matches(&format!(".{ext}")).to_string();
+        let last = names[names.len() - 1].trim_end_matches(&format!(".{ext}")).to_string();
+        format!("{} – {}.{}", first, last.rsplit('_').next().unwrap_or(""), ext)
+    }
+
+    pub fn next_names_text(&self) -> String {
+        self.names_text(&self.next_names())
+    }
+
+    /// Saves every paper into the save folder under the next filing names. Never overwrites.
     pub fn save_now(&mut self) -> bool {
-        let name = self.next_name();
-        let path = self.save_dir.join(&name);
-        match self.export_to(&path) {
-            Ok(()) => {
-                self.unsaved = false;
-                self.sheet_dirty = true;
-                true
-            }
-            Err(e) => {
+        let names = self.next_names();
+        let ext = FMTS[self.fmt].to_string();
+        let _ = std::fs::create_dir_all(&self.save_dir);
+        for (i, name) in names.iter().enumerate() {
+            let (w, h, rgb) = self.render_page(i);
+            if let Err(e) = write_image(&self.save_dir.join(name), &ext, w, h, &rgb, self.dpi) {
                 self.status = format!("Could not save: {e}");
-                false
+                return false;
             }
         }
+        let folder = self.fit_dir(&self.save_dir.clone(), 330.0, 12.0);
+        self.status = if names.len() == 1 {
+            format!("Saved {} in {}", names[0], folder)
+        } else {
+            format!("Saved {} papers as {} in {}", names.len(), self.names_text(&names), folder)
+        };
+        self.unsaved = false;
+        self.sheet_dirty = true;
+        self.dirty = true;
+        true
+    }
+
+    // ------------------------------------------------------------------ papers
+
+    /// Shows paper `i`; the one on screen keeps its drawing and its own undo.
+    pub fn go_page(&mut self, i: usize) {
+        if i == self.doc.cur || i >= self.doc.page_count() {
+            return;
+        }
+        self.live = None;
+        self.drag = Drag::None;
+        self.placing = None;
+        self.clear_sel();
+        self.knob_to_zoom();
+        self.doc.switch_to(i);
+        self.status = format!("Paper {} of {}", i + 1, self.doc.page_count());
+        self.dirty = true;
+    }
+
+    /// A fresh paper; the others stay as they are.
+    pub fn new_paper(&mut self) {
+        self.live = None;
+        self.drag = Drag::None;
+        self.placing = None;
+        self.clear_sel();
+        self.knob_to_zoom();
+        self.doc.new_page();
+        self.status = format!("Paper {} added. The other papers are kept.", self.doc.page_count());
+        self.dirty = true;
+    }
+
+    /// The paper's number, printed in a circle in its top-left corner (only with 2+ papers).
+    /// `ox`, `oy`: the sheet's corner in device pixels, `u`: device pixels per sheet unit.
+    fn draw_badge(&self, pm: &mut PixmapMut, n: usize, ox: f32, oy: f32, u: f32) {
+        let ink = if self.doc.paper == Paper::Blueprint { 0xffffff } else { 0x3c4046 };
+        let (cx, cy, r) = (ox + 34.0 * u, oy + 34.0 * u, 15.0 * u);
+        stroke_circle(pm, 1.0, cx, cy, r, color(ink, 0.85), 1.5 * u);
+        let t = n.to_string();
+        self.fonts.draw_c(pm, &t, cx, cy + 5.6 * u, 15.5 * u, Weight::Bold, ink, 0.9, 0.0, 1.0);
     }
 
     pub fn set_save_dir(&mut self, dir: PathBuf) {
@@ -2379,7 +2680,7 @@ impl App {
     /// Closing: asks first when the sheet has changes that were never saved.
     /// Returns true when the app may close straight away.
     pub fn begin_close(&mut self) -> bool {
-        let empty = self.doc.strokes.is_empty() && self.doc.pictures.is_empty();
+        let empty = self.doc.all_empty();
         if !self.unsaved || empty {
             self.flush_save();
             return true;
@@ -2397,15 +2698,16 @@ impl App {
         ((sw * k).round() as u32, (sh * k).round() as u32)
     }
 
-    /// The sheet at export size: paper first, then the ink on top.
-    pub fn render_sheet(&mut self) -> (u32, u32, Vec<u8>) {
+    /// Paper `i` at export size: paper, pictures, its number (with 2+ papers), then the ink.
+    pub fn render_page(&mut self, i: usize) -> (u32, u32, Vec<u8>) {
         let (w, h) = self.export_px();
         let k = self.dpi as f32 / 96.0;
         let mut ink = Pixmap::new(w, h).expect("export ink");
         {
             let mut m = ink.as_mut();
             let tf = Transform::from_scale(k, k);
-            for st in &self.doc.strokes {
+            let (strokes, _) = self.doc.page(i);
+            for st in strokes {
                 stroke::render(&mut m, st, tf, k, None, &mut self.grain, (0.0, 0.0));
             }
         }
@@ -2414,8 +2716,12 @@ impl App {
         {
             let mut m = out.as_mut();
             let tf = Transform::from_scale(k, k);
-            for pic in &self.doc.pictures {
+            let (_, pictures) = self.doc.page(i);
+            for pic in pictures {
                 draw_picture(&mut m, pic, (pic.x, pic.y, pic.w, pic.h), tf, None, FilterQuality::Bicubic);
+            }
+            if self.doc.page_count() > 1 {
+                self.draw_badge(&mut m, i + 1, 0.0, 0.0, k);
             }
         }
         out.draw_pixmap(0, 0, ink.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
@@ -2428,7 +2734,7 @@ impl App {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let (w, h, rgb) = self.render_sheet();
+        let (w, h, rgb) = self.render_page(self.doc.cur);
         write_image(path, &ext, w, h, &rgb, self.dpi)?;
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let folder = path.parent().map(|d| self.fit_dir(d, 330.0, 12.0)).unwrap_or_default();
