@@ -67,12 +67,31 @@ pub struct ToolSet {
     pub opacity: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LeftKnob {
+    Size,
+    Colour,
+    Zoom,
+}
+
+impl LeftKnob {
+    const ALL: [LeftKnob; 3] = [LeftKnob::Size, LeftKnob::Colour, LeftKnob::Zoom];
+
+    fn idx(self) -> usize {
+        match self {
+            LeftKnob::Size => 0,
+            LeftKnob::Colour => 1,
+            LeftKnob::Zoom => 2,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Drag {
     None,
     Knob { c: (f32, f32), last: f32, total: f32 },
-    /// Turning the knob on the left; `val` follows the setting smoothly while turning.
-    Zoom { c: (f32, f32), last: f32, total: f32, val: f32 },
+    /// Turning one of the knobs on the left; `val` follows the setting smoothly while turning.
+    Zoom { which: LeftKnob, c: (f32, f32), last: f32, total: f32, val: f32 },
     Draw,
     Pan,
     Lasso,
@@ -231,7 +250,7 @@ pub struct App {
     cache_key: Option<CacheKey>,
     mask: Option<Mask>,
     knob_img: Option<(Pixmap, f32)>,
-    zoom_img: Option<(Pixmap, f32, f32)>,
+    zoom_img: [Option<(Pixmap, f32, f32)>; 3],
     /// Zoom knob on the left: 0 = none, 1 = twin (same size as the Tool Knob), 2 = small.
     pub zoom_style: u8,
     pub knob_mode: KnobMode,
@@ -507,7 +526,7 @@ impl App {
             cache_key: None,
             mask: None,
             knob_img: None,
-            zoom_img: None,
+            zoom_img: [None, None, None],
             zoom_style: 1,
             knob_mode: KnobMode::Zoom,
             recent: vec![],
@@ -549,13 +568,29 @@ impl App {
         ((self.w - 150.0).round(), (self.h - SH - 152.0).round())
     }
 
+    /// Centre, radius and left column width for one of the three stacked left knobs
+    /// (Size on top, Colour in the middle, Zoom at the bottom).
+    fn left_knob_geom(&self, which: LeftKnob) -> Option<((f32, f32), f32, f32)> {
+        let (cx, r_zoom, col, bottom_pad, dy_color, dy_size, r_color, r_size) = match self.zoom_style {
+            1 => (150.0, KR, 290.0, 152.0, 196.0, 166.0, 56.0, 44.0),
+            2 => (112.0, 50.0, 214.0, 118.0, 136.0, 114.0, 40.0, 32.0),
+            _ => return None,
+        };
+        let cy_zoom = (self.h - SH - bottom_pad).round();
+        let avail = (cy_zoom - (TB + r_size + 26.0)).max(80.0);
+        let scale = if dy_color + dy_size > avail { avail / (dy_color + dy_size) } else { 1.0 };
+        let cy_color = (cy_zoom - dy_color * scale).round();
+        let cy_size = (cy_color - dy_size * scale).round();
+        match which {
+            LeftKnob::Size => Some(((cx, cy_size), r_size, col)),
+            LeftKnob::Colour => Some(((cx, cy_color), r_color, col)),
+            LeftKnob::Zoom => Some(((cx, cy_zoom), r_zoom, col)),
+        }
+    }
+
     /// The zoom knob's centre, radius and the width kept free for it on the left.
     pub fn zoom_geom(&self) -> Option<((f32, f32), f32, f32)> {
-        match self.zoom_style {
-            1 => Some(((150.0, (self.h - SH - 152.0).round()), KR, 290.0)),
-            2 => Some(((112.0, (self.h - SH - 118.0).round()), 50.0, 214.0)),
-            _ => None,
-        }
+        self.left_knob_geom(LeftKnob::Zoom)
     }
 
     fn fit_area(&self) -> (f32, f32, f32, f32) {
@@ -655,9 +690,17 @@ impl App {
         }
     }
 
-    /// The setting's value as the knob sees it (a smooth number while turning).
-    fn knob_value(&self) -> f32 {
-        match self.knob_mode {
+    fn left_knob_mode(&self, which: LeftKnob) -> KnobMode {
+        match which {
+            LeftKnob::Size => KnobMode::Size,
+            LeftKnob::Colour => KnobMode::Colour,
+            LeftKnob::Zoom => self.knob_mode,
+        }
+    }
+
+    /// The setting's value as a left knob sees it (a smooth number while turning).
+    fn left_knob_value(&self, which: LeftKnob) -> f32 {
+        match self.left_knob_mode(which) {
             KnobMode::Zoom => self.zoom,
             KnobMode::Size => self.sets[self.tool_idx].size,
             KnobMode::Opacity => self.sets[self.tool_idx].opacity as f32,
@@ -666,14 +709,18 @@ impl App {
         }
     }
 
-    /// Where the left knob's dot points for the current setting (225° … 495°, like a volume knob).
-    fn knob_angle(&self) -> f32 {
-        match self.knob_mode {
+    fn knob_value(&self) -> f32 {
+        self.left_knob_value(LeftKnob::Zoom)
+    }
+
+    /// Where a left knob's dot points for its current setting (225° … 495°, like a volume knob).
+    fn left_knob_angle(&self, which: LeftKnob) -> f32 {
+        match self.left_knob_mode(which) {
             KnobMode::Zoom => Self::zoom_angle(self.zoom),
             KnobMode::Size => Self::size_angle(self.sets[self.tool_idx].size),
             KnobMode::Opacity => Self::pct_angle(self.sets[self.tool_idx].opacity as f32),
             KnobMode::PicOpacity => Self::pct_angle(self.value_of(2)),
-            KnobMode::Colour => 225.0 + RING_STEP * self.knob_value(),
+            KnobMode::Colour => 225.0 + RING_STEP * self.left_knob_value(which),
         }
     }
 
@@ -685,9 +732,9 @@ impl App {
         225.0 + 270.0 * ((v - 5.0) / 95.0).clamp(0.0, 1.0)
     }
 
-    /// Turning the left knob by `d` degrees; `val` is the smooth value carried by the drag.
-    fn knob_turn(&mut self, d: f32, val: f32) -> f32 {
-        match self.knob_mode {
+    /// Turning one of the left knobs by `d` degrees; `val` is the smooth value carried by the drag.
+    fn left_knob_turn(&mut self, which: LeftKnob, d: f32, val: f32) -> f32 {
+        match self.left_knob_mode(which) {
             KnobMode::Zoom => {
                 self.zoom_centre((ZMAX / ZMIN).powf(d / 270.0));
                 val
@@ -1242,10 +1289,13 @@ impl App {
             self.drag = Drag::Knob { c: (cx, cy), last: ang(x, y, cx, cy), total: 0.0 };
             return;
         }
-        if let Some(((zx, zy), zr, _)) = self.zoom_geom() {
-            if dist(x, y, zx, zy) <= zr {
-                self.drag = Drag::Zoom { c: (zx, zy), last: ang(x, y, zx, zy), total: 0.0, val: self.knob_value() };
-                return;
+        for which in LeftKnob::ALL {
+            if let Some(((zx, zy), zr, _)) = self.left_knob_geom(which) {
+                if dist(x, y, zx, zy) <= zr {
+                    let val = self.left_knob_value(which);
+                    self.drag = Drag::Zoom { which, c: (zx, zy), last: ang(x, y, zx, zy), total: 0.0, val };
+                    return;
+                }
             }
         }
         if y > TB && y < self.h - SH {
@@ -1390,7 +1440,7 @@ impl App {
         let (px, py) = self.ptr;
         self.ptr = (x, y);
         match self.drag {
-            Drag::Zoom { c, last, total, val } => {
+            Drag::Zoom { which, c, last, total, val } => {
                 let a = ang(x, y, c.0, c.1);
                 let mut d = a - last;
                 if d > 180.0 {
@@ -1400,8 +1450,8 @@ impl App {
                     d += 360.0;
                 }
                 // 270° of turn covers the whole scale (zoom 10–800 %, size, opacity, the colour ring)
-                let v = self.knob_turn(d, val);
-                self.drag = Drag::Zoom { c, last: a, total: total + d, val: v };
+                let v = self.left_knob_turn(which, d, val);
+                self.drag = Drag::Zoom { which, c, last: a, total: total + d, val: v };
             }
             Drag::Knob { c, last, total } => {
                 let a = ang(x, y, c.0, c.1);
@@ -1525,15 +1575,17 @@ impl App {
         self.drag = Drag::None;
         self.dirty = true;
         match drag {
-            Drag::Zoom { total, .. } => {
+            Drag::Zoom { which, total, .. } => {
                 if total.abs() < 3.0 {
-                    // a press without turning: back to zoom, or (already zoom) fit the whole sheet
-                    if self.knob_mode != KnobMode::Zoom {
-                        self.knob_to_zoom();
-                    } else {
-                        self.fit();
+                    // a press without turning: on Zoom back to zoom or fit; on Size/Colour save
+                    if which == LeftKnob::Zoom {
+                        if self.knob_mode != KnobMode::Zoom {
+                            self.knob_to_zoom();
+                        } else {
+                            self.fit();
+                        }
                     }
-                } else if self.knob_mode != KnobMode::Zoom {
+                } else if self.left_knob_mode(which) != KnobMode::Zoom {
                     self.save_settings();
                 }
             }
@@ -1619,18 +1671,25 @@ impl App {
 
     pub fn wheel(&mut self, dx: f32, dy: f32, pixels: bool) {
         let (x, y) = self.ptr;
-        if let Some(((zx, zy), zr, _)) = self.zoom_geom() {
-            if dist(x, y, zx, zy) <= zr + 30.0 {
-                self.wheel_acc += if pixels { dy } else { dy * 36.0 };
-                if self.wheel_acc.abs() >= 24.0 {
-                    let up = self.wheel_acc < 0.0;
-                    self.wheel_acc = 0.0;
-                    match self.armed_k() {
-                        None => self.zoom_centre(if up { 1.12 } else { 1.0 / 1.12 }),
-                        Some(k) => self.adjust(k, if up { 1 } else { -1 }),
+        for which in LeftKnob::ALL {
+            if let Some(((zx, zy), zr, _)) = self.left_knob_geom(which) {
+                if dist(x, y, zx, zy) <= zr + 26.0 {
+                    self.wheel_acc += if pixels { dy } else { dy * 36.0 };
+                    if self.wheel_acc.abs() >= 24.0 {
+                        let up = self.wheel_acc < 0.0;
+                        self.wheel_acc = 0.0;
+                        let d = if up { 1 } else { -1 };
+                        match which {
+                            LeftKnob::Size => self.adjust(0, d),
+                            LeftKnob::Colour => self.adjust(3, d),
+                            LeftKnob::Zoom => match self.armed_k() {
+                                None => self.zoom_centre(if up { 1.12 } else { 1.0 / 1.12 }),
+                                Some(k) => self.adjust(k, d),
+                            },
+                        }
                     }
+                    return;
                 }
-                return;
             }
         }
         let (cx, cy) = self.knob_c();
@@ -1699,9 +1758,11 @@ impl App {
         if dist(x, y, cx, cy) <= KR {
             return true;
         }
-        if let Some(((zx, zy), zr, _)) = self.zoom_geom() {
-            if dist(x, y, zx, zy) <= zr {
-                return true;
+        for which in LeftKnob::ALL {
+            if let Some(((zx, zy), zr, _)) = self.left_knob_geom(which) {
+                if dist(x, y, zx, zy) <= zr {
+                    return true;
+                }
             }
         }
         if let Some((_, r)) = self.placing_rect() {
@@ -1937,9 +1998,11 @@ impl App {
         if dist(x, y, cx, cy) <= KR {
             return Cursor::Grab;
         }
-        if let Some(((zx, zy), zr, _)) = self.zoom_geom() {
-            if dist(x, y, zx, zy) <= zr {
-                return Cursor::Grab;
+        for which in LeftKnob::ALL {
+            if let Some(((zx, zy), zr, _)) = self.left_knob_geom(which) {
+                if dist(x, y, zx, zy) <= zr {
+                    return Cursor::Grab;
+                }
             }
         }
         if y > TB && y < self.h - SH {
@@ -2525,19 +2588,24 @@ impl App {
         }
     }
 
-    /// The knob on the left: zoom with a lens-style scale (10 … 800 %) and a Fit
-    /// mark, or for a moment the setting pressed in the bottom row: a size or opacity
-    /// scale, or a ring of colours floating round it.
+    /// The three vertically aligned knobs on the left: Size (top, small),
+    /// Colour (middle, medium), and Zoom (bottom, large).
     fn draw_zoom_knob(&mut self, pm: &mut PixmapMut, p: &Pal) {
-        let Some(((cx, cy), r, _)) = self.zoom_geom() else { return };
+        for which in LeftKnob::ALL {
+            self.draw_one_left_knob(pm, p, which);
+        }
+    }
+
+    fn draw_one_left_knob(&mut self, pm: &mut PixmapMut, p: &Pal, which: LeftKnob) {
+        let Some(((cx, cy), r, _)) = self.left_knob_geom(which) else { return };
         let s = self.scale;
         let small = r < KR;
-        let mode = self.knob_mode;
+        let mode = self.left_knob_mode(which);
         let pt = |deg: f32, rr: f32| {
             let a = deg.to_radians();
             (cx + rr * a.sin(), cy - rr * a.cos())
         };
-        let ring = r + if small { 6.0 } else { 8.0 };
+        let ring = r + if small { 5.0 } else { 8.0 };
         let line = |pm: &mut PixmapMut, a: (f32, f32), b: (f32, f32), w: f32, c: tiny_skia::Color| {
             let mut pb = PathBuilder::new();
             pb.move_to(a.0, a.1);
@@ -2548,25 +2616,27 @@ impl App {
             }
         };
         if mode == KnobMode::Colour {
-            // colours floating round the knob; the one in use is larger and ringed
+            // colours floating round the Colour knob; the one in use is larger and ringed
             let n = self.chips.len().min(RING_N);
             let chips: Vec<(String, u32)> = self.chips.iter().take(n).cloned().collect();
+            let chip_ring = r + if r < 50.0 { 20.0 } else { 28.0 };
+            let base_r = if r < 50.0 { 7.5 } else { 10.0 };
             for (i, (_, c)) in chips.iter().enumerate() {
-                let (x, y) = pt(225.0 + RING_STEP * i as f32, r + 40.0);
+                let (x, y) = pt(225.0 + RING_STEP * i as f32, chip_ring);
                 let on = *c == self.ink;
                 let hov = self.hover == Some(Hit::Chip(i));
-                let rr = if on { 16.0 } else if hov { 15.0 } else { 13.0 };
+                let rr = if on { base_r + 2.5 } else if hov { base_r + 1.5 } else { base_r };
                 fill_circle(pm, s, x, y + 1.5, rr + 0.5, color(0, p.shadow * 0.9));
                 if on {
-                    stroke_circle(pm, s, x, y, rr + 4.0, color(p.text, 1.0), 1.6);
+                    stroke_circle(pm, s, x, y, rr + 3.0, color(p.text, 1.0), 1.5);
                 }
                 fill_circle(pm, s, x, y, rr, color(*c, 1.0));
                 stroke_circle(pm, s, x, y, rr, color(0, 0.18), 1.0);
-                self.circles.push((x, y, 16.0, Hit::Chip(i)));
+                self.circles.push((x, y, base_r + 3.0, Hit::Chip(i)));
             }
         } else {
             // scale: a faint arc, minor ticks, numbered major ticks
-            let armed = mode != KnobMode::Zoom;
+            let armed = which == LeftKnob::Zoom && mode != KnobMode::Zoom;
             let arc_c = if armed { color(p.sel, 0.9) } else { color(p.muted, 0.45) };
             let mut pb = PathBuilder::new();
             for i in 0..=90 {
@@ -2591,10 +2661,10 @@ impl App {
                 _ if small => vec![(Self::zoom_angle(0.1), "10"), (Self::zoom_angle(0.5), "50"), (Self::zoom_angle(1.0), "100"), (Self::zoom_angle(2.0), "200"), (Self::zoom_angle(8.0), "800")],
                 _ => vec![(Self::zoom_angle(0.1), "10"), (Self::zoom_angle(0.25), "25"), (Self::zoom_angle(0.5), "50"), (Self::zoom_angle(1.0), "100"), (Self::zoom_angle(2.0), "200"), (Self::zoom_angle(4.0), "400"), (Self::zoom_angle(8.0), "800")],
             };
-            let fs = if small { 9.0 } else { 10.0 };
+            let fs = if small { 8.5 } else { 10.0 };
             for (deg, label) in &marks {
-                line(pm, pt(*deg, ring), pt(*deg, ring + 8.0), 1.4, color(p.muted, 0.9));
-                let (lx, ly) = pt(*deg, ring + if small { 17.0 } else { 20.0 });
+                line(pm, pt(*deg, ring), pt(*deg, ring + if small { 6.0 } else { 8.0 }), 1.4, color(p.muted, 0.9));
+                let (lx, ly) = pt(*deg, ring + if small { 14.0 } else { 20.0 });
                 self.fonts.draw_c(pm, label, lx, ly + fs * 0.36, fs, Weight::Regular, if armed { p.text } else { p.muted }, 1.0, 0.0, s);
             }
             if mode == KnobMode::Zoom {
@@ -2609,22 +2679,23 @@ impl App {
             }
         }
         // the puck itself
-        let stale = self.zoom_img.as_ref().is_none_or(|(_, sc, rr)| (*sc - s).abs() > 1e-3 || (*rr - r).abs() > 1e-3);
+        let idx = which.idx();
+        let stale = self.zoom_img[idx].as_ref().is_none_or(|(_, sc, rr)| (*sc - s).abs() > 1e-3 || (*rr - r).abs() > 1e-3);
         if stale {
-            self.zoom_img = Some((knob::image(r, s), s, r));
+            self.zoom_img[idx] = Some((knob::image(r, s), s, r));
         }
-        if let Some((img, _, _)) = &self.zoom_img {
+        if let Some((img, _, _)) = &self.zoom_img[idx] {
             let pad = knob::pad(r, s);
             let px = ((cx - r - pad) * s).round() as i32;
             let py = ((cy - r - pad) * s).round() as i32;
             pm.draw_pixmap(px, py, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
-        // ringed in the accent while it holds a setting from the bottom row
-        if mode != KnobMode::Zoom {
+        // ringed in the accent while the Zoom knob temporarily holds another setting
+        if which == LeftKnob::Zoom && mode != KnobMode::Zoom {
             stroke_circle(pm, s, cx, cy, r + 2.0, color(p.sel, 1.0), 2.5);
         }
         let dot_c = if mode == KnobMode::Colour { self.ink } else { 0xdedede };
-        knob::dot(pm, s, cx, cy, r, self.knob_angle(), dot_c);
+        knob::dot(pm, s, cx, cy, r, self.left_knob_angle(which), dot_c);
         let st = self.sets[self.tool_idx];
         let (title, value) = match mode {
             KnobMode::Zoom => ("ZOOM".to_string(), format!("{} %", (self.zoom * 100.0).round() as i32)),
@@ -2633,19 +2704,21 @@ impl App {
             KnobMode::PicOpacity => ("PICTURE".to_string(), format!("{} %", self.value_of(2))),
             KnobMode::Colour => ("COLOUR".to_string(), self.ink_name.clone()),
         };
+        let vfs = if r < 50.0 { 9.0 } else if small { 9.5 } else { 10.5 };
+        let tfs = if r < 50.0 { 9.5 } else if small { 10.5 } else { 11.5 };
         let mut value = value;
-        while value.chars().count() > 3 && self.fonts.measure(&value, 10.5, Weight::Regular, 0.0) > r * 1.3 {
+        while value.chars().count() > 3 && self.fonts.measure(&value, vfs, Weight::Regular, 0.0) > r * 1.3 {
             value.pop();
             if !value.ends_with('…') {
                 value.pop();
                 value.push('…');
             }
         }
-        if small {
-            self.fonts.draw_c(pm, &value, cx, cy + 5.0, 13.0, Weight::Bold, 0xf1f1f1, 1.0, 0.0, s);
+        if r < 38.0 {
+            self.fonts.draw_c(pm, &value, cx, cy + 4.5, 11.0, Weight::Bold, 0xf1f1f1, 1.0, 0.0, s);
         } else {
-            self.fonts.draw_c(pm, &title, cx, cy + 2.0, 11.5, Weight::Bold, 0xf1f1f1, 1.0, 0.2, s);
-            self.fonts.draw_c(pm, &value, cx, cy + 19.0, 10.5, Weight::Regular, 0xffffff, 0.6, 0.0, s);
+            self.fonts.draw_c(pm, &title, cx, cy + if small { 0.0 } else { 2.0 }, tfs, Weight::Bold, 0xf1f1f1, 1.0, 0.2, s);
+            self.fonts.draw_c(pm, &value, cx, cy + if small { 14.5 } else { 19.0 }, vfs, Weight::Regular, 0xffffff, 0.6, 0.0, s);
         }
     }
 
