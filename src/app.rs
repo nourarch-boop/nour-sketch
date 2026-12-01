@@ -214,6 +214,8 @@ pub struct App {
     pub space: bool,
     pub shift: bool,
     pub cmd: bool,
+    /// Ctrl or Option held: with scrolling they zoom (how some Wacom drivers send a pinch).
+    pub zoom_key: bool,
     pub export_mode: bool,
     pub fmt: usize,
     pub dpi: u32,
@@ -449,6 +451,7 @@ impl App {
             space: false,
             shift: false,
             cmd: false,
+            zoom_key: false,
             export_mode: false,
             fmt: FMTS.iter().position(|f| *f == st.fmt).unwrap_or(1),
             dpi: if st.dpi == 150 { 150 } else { 300 },
@@ -1612,13 +1615,14 @@ impl App {
         if y <= TB || y >= self.h - SH {
             return;
         }
-        if pixels && !self.cmd {
+        if pixels && !self.cmd && !self.zoom_key {
             self.ox += dx;
             self.oy += dy;
             self.fitted = false;
         } else {
             let f = if pixels { (dy * 0.01).exp() } else { 1.1f32.powf(dy) };
             self.zoom_at(x, y, f);
+            self.status = format!("Zoom {} %", (self.zoom * 100.0).round() as i32);
         }
         self.dirty = true;
     }
@@ -1633,9 +1637,11 @@ impl App {
         self.dirty = true;
     }
 
+    /// Two fingers pinching (trackpad, or a Wacom whose driver sends a pinch).
     pub fn pinch(&mut self, delta: f32) {
         let (x, y) = self.ptr;
-        self.zoom_at(x, y, 1.0 + delta);
+        self.zoom_at(x, y, (1.0 + delta).clamp(0.5, 2.0));
+        self.status = format!("Pinch zoom {} %", (self.zoom * 100.0).round() as i32);
     }
 
     fn zoom_centre(&mut self, f: f32) {

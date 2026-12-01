@@ -114,6 +114,12 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                 app.cmd = false;
             }
             "text" => app.text(arg),
+            "pinch" => app.pinch(arg.parse().unwrap_or(0.0)),
+            "ctrlwheel" => {
+                app.zoom_key = true;
+                app.wheel(0.0, arg.parse().unwrap_or(0.0), true);
+                app.zoom_key = false;
+            }
             "wheel" => {
                 let (dx, dy) = xy(arg);
                 app.wheel(dx, dy, true);

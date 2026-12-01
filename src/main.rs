@@ -420,6 +420,7 @@ impl ApplicationHandler for Runner {
                     let st = m.state();
                     app.shift = st.shift_key();
                     app.cmd = st.super_key() || (cfg!(not(target_os = "macos")) && st.control_key());
+                    app.zoom_key = st.control_key() || st.alt_key();
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
