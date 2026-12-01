@@ -34,7 +34,8 @@ drawn by this app's own code. Saves JPG, PNG and TIFF at print resolution.
 - **Lasso**: draw round strokes, drag them to move, Delete removes them.
 - **Pen**: on Linux (Wayland, e.g. KDE Plasma on an Asus ROG Flow Z13) and with a
   Wacom on the Mac, pen pressure sets the width of every pen (pencil, fineliner,
-  marker, brush, charcoal, eraser); the eraser end of the pen erases. Mouse
+  marker, brush, charcoal, eraser); the eraser end of the pen erases. Once a pen
+  has been used, only the pen draws: one finger (or the mouse) on the sheet moves it. Mouse
   strokes keep their usual look. Linux pen support came from the `Stylus-fix`
   branch (Wayland `zwp_tablet_v2`, `src/tablet.rs`).
 - **Trackpad**: two-finger tap = undo, pinch = zoom, two-finger swipe = move the

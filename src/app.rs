@@ -262,6 +262,9 @@ pub struct App {
     pub save_dir: PathBuf,
     pen_pressure: Option<f32>,
     pen_eraser: bool,
+    /// A real pen has been used in this session: from then on only the pen draws,
+    /// and a finger (or the mouse) on the sheet moves it.
+    pub pen_seen: bool,
 }
 
 /// Draws a picture into `rect` (sheet units) through the sheet transform `tf`.
@@ -489,6 +492,7 @@ impl App {
             save_dir: st.save_dir.as_ref().map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(App::default_dir),
             pen_pressure: None,
             pen_eraser: false,
+            pen_seen: false,
         };
         app.load_pictures(&sheet_pics);
         app.refresh_chips();
@@ -1134,14 +1138,29 @@ impl App {
     // ------------------------------------------------------------------ pointer
 
     pub fn pen_down(&mut self, x: f32, y: f32, pressure: Option<f32>, eraser: bool) {
+        self.note_pen();
         self.pen_pressure = pressure;
         self.pen_eraser = eraser;
         self.pointer_down_at(x, y);
     }
 
     pub fn pen_move(&mut self, x: f32, y: f32, pressure: Option<f32>) {
+        self.note_pen();
         self.pen_pressure = pressure;
         self.pointer_move_at(x, y);
+    }
+
+    fn note_pen(&mut self) {
+        if !self.pen_seen {
+            self.pen_seen = true;
+            self.status = "Pen found: the pen draws, one finger or the mouse moves the sheet.".into();
+            self.dirty = true;
+        }
+    }
+
+    /// A finger or the mouse (not the pen) once a pen is in use: it moves the sheet.
+    fn finger_pans(&self) -> bool {
+        self.pen_seen && self.pen_pressure.is_none()
     }
 
     pub fn pen_up(&mut self) {
@@ -1279,7 +1298,7 @@ impl App {
     }
 
     fn canvas_down(&mut self, x: f32, y: f32) {
-        let t = if self.space {
+        let t = if self.space || self.finger_pans() {
             Tool::Hand
         } else if self.pen_eraser {
             // the eraser end of the pen
@@ -1886,7 +1905,7 @@ impl App {
                     return Cursor::Move;
                 }
             }
-            let t = if self.space { Tool::Hand } else { self.tool() };
+            let t = if self.space || self.finger_pans() { Tool::Hand } else { self.tool() };
             if !self.on_sheet(x, y) && t != Tool::Lasso {
                 return Cursor::Grab;
             }
