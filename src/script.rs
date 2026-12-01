@@ -65,7 +65,7 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                     let (x, y) = xy(p);
                     [x * sw, y * sh, 0.6]
                 }).collect();
-                app.doc.push(Stroke { tool: t, color: app.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts, pen: false });
+                app.doc.push(Stroke { tool: t, color: app.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts, pen: false, angle: app.qalam_angle });
             }
             "down" => {
                 let (x, y) = xy(arg);

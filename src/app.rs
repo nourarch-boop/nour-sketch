@@ -70,6 +70,7 @@ pub struct ToolSet {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LeftKnob {
+    Angle,
     Opacity,
     Size,
     Colour,
@@ -77,14 +78,15 @@ enum LeftKnob {
 }
 
 impl LeftKnob {
-    const ALL: [LeftKnob; 4] = [LeftKnob::Opacity, LeftKnob::Size, LeftKnob::Colour, LeftKnob::Zoom];
+    const ALL: [LeftKnob; 5] = [LeftKnob::Angle, LeftKnob::Opacity, LeftKnob::Size, LeftKnob::Colour, LeftKnob::Zoom];
 
     fn idx(self) -> usize {
         match self {
-            LeftKnob::Opacity => 0,
-            LeftKnob::Size => 1,
-            LeftKnob::Colour => 2,
-            LeftKnob::Zoom => 3,
+            LeftKnob::Angle => 0,
+            LeftKnob::Opacity => 1,
+            LeftKnob::Size => 2,
+            LeftKnob::Colour => 3,
+            LeftKnob::Zoom => 4,
         }
     }
 }
@@ -122,6 +124,7 @@ pub enum KnobMode {
     Opacity,
     Colour,
     PicOpacity,
+    Angle,
 }
 
 const RING_N: usize = 16;
@@ -253,7 +256,8 @@ pub struct App {
     cache_key: Option<CacheKey>,
     mask: Option<Mask>,
     knob_img: Option<(Pixmap, f32)>,
-    zoom_img: [Option<(Pixmap, f32, f32)>; 4],
+    zoom_img: [Option<(Pixmap, f32, f32)>; 5],
+    pub qalam_angle: f32,
     /// Zoom knob on the left: 0 = none, 1 = twin (same size as the Tool Knob), 2 = small.
     pub zoom_style: u8,
     pub knob_mode: KnobMode,
@@ -529,7 +533,8 @@ impl App {
             cache_key: None,
             mask: None,
             knob_img: None,
-            zoom_img: [None, None, None, None],
+            zoom_img: [None, None, None, None, None],
+            qalam_angle: 70.0,
             zoom_style: 1,
             knob_mode: KnobMode::Zoom,
             recent: vec![],
@@ -571,22 +576,24 @@ impl App {
         ((self.w - 150.0).round(), (self.h - SH - 152.0).round())
     }
 
-    /// Centre, radius and left column width for one of the four stacked left knobs
-    /// (Opacity at top, Size, Colour, and Zoom at the bottom).
+    /// Centre, radius and left column width for one of the five stacked left knobs
+    /// (Angle at top, Opacity, Size, Colour, and Zoom at the bottom).
     fn left_knob_geom(&self, which: LeftKnob) -> Option<((f32, f32), f32, f32)> {
-        let (cx, r_zoom, col, bottom_pad, dy_color, dy_size, dy_opacity, r_color, r_size, r_opacity) = match self.zoom_style {
-            1 => (150.0, KR, 290.0, 152.0, 196.0, 166.0, 138.0, 56.0, 44.0, 44.0),
-            2 => (112.0, 50.0, 214.0, 118.0, 136.0, 114.0, 96.0, 40.0, 32.0, 32.0),
+        let (cx, r_zoom, col, bottom_pad, dy_color, dy_size, dy_opacity, dy_angle, r_color, r_size, r_opacity, r_angle) = match self.zoom_style {
+            1 => (150.0, KR, 290.0, 152.0, 184.0, 150.0, 120.0, 120.0, 54.0, 40.0, 40.0, 40.0),
+            2 => (112.0, 50.0, 214.0, 118.0, 128.0, 106.0, 86.0, 86.0, 38.0, 30.0, 30.0, 30.0),
             _ => return None,
         };
         let cy_zoom = (self.h - SH - bottom_pad).round();
-        let avail = (cy_zoom - (TB + r_opacity + 26.0)).max(120.0);
-        let total_dy = dy_color + dy_size + dy_opacity;
+        let avail = (cy_zoom - (TB + r_angle + 22.0)).max(160.0);
+        let total_dy = dy_color + dy_size + dy_opacity + dy_angle;
         let scale = if total_dy > avail { avail / total_dy } else { 1.0 };
         let cy_color = (cy_zoom - dy_color * scale).round();
         let cy_size = (cy_color - dy_size * scale).round();
         let cy_opacity = (cy_size - dy_opacity * scale).round();
+        let cy_angle = (cy_opacity - dy_angle * scale).round();
         match which {
+            LeftKnob::Angle => Some(((cx, cy_angle), r_angle, col)),
             LeftKnob::Opacity => Some(((cx, cy_opacity), r_opacity, col)),
             LeftKnob::Size => Some(((cx, cy_size), r_size, col)),
             LeftKnob::Colour => Some(((cx, cy_color), r_color, col)),
@@ -665,7 +672,7 @@ impl App {
     /// Which bottom-row setting the left knob is holding (0 size, 1 opacity, 2 picture opacity, 3 colour).
     fn armed_k(&self) -> Option<u8> {
         match self.knob_mode {
-            KnobMode::Zoom => None,
+            KnobMode::Zoom | KnobMode::Angle => None,
             KnobMode::Size => Some(0),
             KnobMode::Opacity => Some(1),
             KnobMode::PicOpacity => Some(2),
@@ -698,6 +705,7 @@ impl App {
 
     fn left_knob_mode(&self, which: LeftKnob) -> KnobMode {
         match which {
+            LeftKnob::Angle => KnobMode::Angle,
             LeftKnob::Opacity => KnobMode::Opacity,
             LeftKnob::Size => KnobMode::Size,
             LeftKnob::Colour => KnobMode::Colour,
@@ -709,6 +717,7 @@ impl App {
     fn left_knob_value(&self, which: LeftKnob) -> f32 {
         match self.left_knob_mode(which) {
             KnobMode::Zoom => self.zoom,
+            KnobMode::Angle => self.qalam_angle,
             KnobMode::Size => self.sets[self.tool_idx].size,
             KnobMode::Opacity => self.sets[self.tool_idx].opacity as f32,
             KnobMode::PicOpacity => self.value_of(2),
@@ -724,11 +733,16 @@ impl App {
     fn left_knob_angle(&self, which: LeftKnob) -> f32 {
         match self.left_knob_mode(which) {
             KnobMode::Zoom => Self::zoom_angle(self.zoom),
+            KnobMode::Angle => Self::angle_angle(self.qalam_angle),
             KnobMode::Size => Self::size_angle(self.sets[self.tool_idx].size),
             KnobMode::Opacity => Self::pct_angle(self.sets[self.tool_idx].opacity as f32),
             KnobMode::PicOpacity => Self::pct_angle(self.value_of(2)),
             KnobMode::Colour => 225.0 + RING_STEP * self.left_knob_value(which),
         }
+    }
+
+    fn angle_angle(v: f32) -> f32 {
+        225.0 + 270.0 * (v / 180.0).clamp(0.0, 1.0)
     }
 
     fn size_angle(v: f32) -> f32 {
@@ -745,6 +759,12 @@ impl App {
             KnobMode::Zoom => {
                 self.zoom_centre((ZMAX / ZMIN).powf(d / 270.0));
                 val
+            }
+            KnobMode::Angle => {
+                let v = (val + d * 180.0 / 270.0).clamp(0.0, 180.0);
+                self.qalam_angle = v.round();
+                self.dirty = true;
+                v
             }
             KnobMode::Size => {
                 let v = (val * 96f32.powf(d / 270.0)).clamp(0.5, 48.0);
@@ -1438,7 +1458,7 @@ impl App {
                 let p = self.to_sheet(x, y);
                 let p0 = self.pen_pressure.map(|pr| pr.clamp(0.05, 1.0)).unwrap_or(0.6);
                 let pen = self.pen_pressure.is_some();
-                self.live = Some(Stroke { tool: dt, color: self.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts: vec![[p.0, p.1, p0]], pen });
+                self.live = Some(Stroke { tool: dt, color: self.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts: vec![[p.0, p.1, p0]], pen, angle: self.qalam_angle });
                 self.drag = Drag::Draw;
                 if dt == Tool::Eraser {
                     self.erase_tail();
@@ -1518,6 +1538,9 @@ impl App {
                 let h = self.hit_at(x, y);
                 if h != self.hover {
                     self.hover = h;
+                    self.dirty = true;
+                }
+                if self.tool() == Tool::Qalam {
                     self.dirty = true;
                 }
             }
@@ -1685,6 +1708,10 @@ impl App {
                         self.wheel_acc = 0.0;
                         let d = if up { 1 } else { -1 };
                         match which {
+                            LeftKnob::Angle => {
+                                self.qalam_angle = (self.qalam_angle + (d as f32) * 5.0).clamp(0.0, 180.0);
+                                self.dirty = true;
+                            }
                             LeftKnob::Opacity => self.adjust(1, d),
                             LeftKnob::Size => self.adjust(0, d),
                             LeftKnob::Colour => self.adjust(3, d),
@@ -2198,6 +2225,7 @@ impl App {
         self.draw_strip(pm, &p);
         self.draw_knob(pm, &p);
         self.draw_zoom_knob(pm, &p);
+        self.draw_qalam_cursor(pm, &p);
         if self.closing {
             self.hits.clear();
             self.circles.clear();
@@ -2663,6 +2691,7 @@ impl App {
                 line(pm, pt(deg, ring), pt(deg, ring + 3.5), 1.0, color(p.muted, 0.45));
             }
             let marks: Vec<(f32, &str)> = match mode {
+                KnobMode::Angle => vec![(Self::angle_angle(0.0), "0"), (Self::angle_angle(45.0), "45"), (Self::angle_angle(90.0), "90"), (Self::angle_angle(135.0), "135"), (Self::angle_angle(180.0), "180")],
                 KnobMode::Size => vec![(Self::size_angle(0.5), "0.5"), (Self::size_angle(1.0), "1"), (Self::size_angle(2.0), "2"), (Self::size_angle(4.0), "4"), (Self::size_angle(8.0), "8"), (Self::size_angle(16.0), "16"), (Self::size_angle(48.0), "48")],
                 KnobMode::Opacity | KnobMode::PicOpacity => vec![(Self::pct_angle(5.0), "5"), (Self::pct_angle(25.0), "25"), (Self::pct_angle(50.0), "50"), (Self::pct_angle(75.0), "75"), (Self::pct_angle(100.0), "100")],
                 _ if small => vec![(Self::zoom_angle(0.1), "10"), (Self::zoom_angle(0.5), "50"), (Self::zoom_angle(1.0), "100"), (Self::zoom_angle(2.0), "200"), (Self::zoom_angle(8.0), "800")],
@@ -2706,6 +2735,7 @@ impl App {
         let st = self.sets[self.tool_idx];
         let (title, value) = match mode {
             KnobMode::Zoom => ("ZOOM".to_string(), format!("{} %", (self.zoom * 100.0).round() as i32)),
+            KnobMode::Angle => ("ANGLE".to_string(), format!("{}°", self.qalam_angle.round() as i32)),
             KnobMode::Size => ("SIZE".to_string(), fmt_size(st.size)),
             KnobMode::Opacity => ("OPACITY".to_string(), format!("{} %", st.opacity)),
             KnobMode::PicOpacity => ("PICTURE".to_string(), format!("{} %", self.value_of(2))),
@@ -2758,6 +2788,53 @@ impl App {
         let by = (max_y + pad + 24.0).clamp(TB + 24.0, self.h - SH - 24.0);
         fill_rrect(pm, self.scale, bx, by - 14.0, bw, 32.0, 9.0, color(0, p.shadow));
         self.card_btn(pm, p, bx, by, label, Hit::SmoothQalam);
+    }
+
+    fn draw_qalam_cursor(&self, pm: &mut PixmapMut, _p: &Pal) {
+        if self.test || self.closing || self.export_mode || self.placing.is_some() || self.tool() != Tool::Qalam {
+            return;
+        }
+        let (x, y) = self.ptr;
+        if y <= TB || y >= self.h - SH || self.hover.is_some() {
+            return;
+        }
+        let (kx, ky) = self.knob_c();
+        if dist(x, y, kx, ky) <= KR {
+            return;
+        }
+        for which in LeftKnob::ALL {
+            if let Some(((zx, zy), zr, _)) = self.left_knob_geom(which) {
+                if dist(x, y, zx, zy) <= zr {
+                    return;
+                }
+            }
+        }
+        let s = self.scale;
+        let hw = (self.sets[self.tool_idx].size * self.zoom * 0.5).max(3.0);
+        let ht = (hw * 0.14).max(1.5);
+        let ((nx_u, ny_u), (tx_u, ty_u)) = stroke::qalam_nib_axes(self.qalam_angle);
+        let (nx, ny) = (nx_u * hw, ny_u * hw);
+        let (tx, ty) = (tx_u * ht, ty_u * ht);
+        let mut pb = PathBuilder::new();
+        pb.move_to(x - nx - tx, y - ny - ty);
+        pb.line_to(x + nx - tx, y + ny - ty);
+        pb.line_to(x + nx + tx, y + ny + ty);
+        pb.line_to(x - nx + tx, y - ny + ty);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            pm.fill_path(&path, &solid(color(0x222226, 0.72)), FillRule::Winding, Transform::from_scale(s, s), None);
+            let st = SkStroke { width: 1.0, ..Default::default() };
+            pm.stroke_path(&path, &solid(color(0xffffff, 0.85)), &st, Transform::from_scale(s, s), None);
+        }
+        let mut ch = PathBuilder::new();
+        ch.move_to(x - 3.5, y);
+        ch.line_to(x + 3.5, y);
+        ch.move_to(x, y - 3.5);
+        ch.line_to(x, y + 3.5);
+        if let Some(path) = ch.finish() {
+            let st = SkStroke { width: 1.0, ..Default::default() };
+            pm.stroke_path(&path, &solid(color(0xffffff, 0.9)), &st, Transform::from_scale(s, s), None);
+        }
     }
 
     fn draw_knob(&mut self, pm: &mut PixmapMut, p: &Pal) {
@@ -3155,7 +3232,7 @@ impl App {
                     [ax + (bx - ax) * t - uy * wv, ay + (by - ay) * t + ux * wv, 0.6]
                 })
                 .collect();
-            Arc::new(Stroke { tool: Tool::Pencil, color: 0x3c4046, size, opacity: op, pts, pen: false })
+            Arc::new(Stroke { tool: Tool::Pencil, color: 0x3c4046, size, opacity: op, pts, pen: false, angle: 70.0 })
         };
         let (nx, nt, nb) = (0.34, 0.22, 0.80);
         out.push(line(0.03, 0.56, 0.66, 0.56, 0.0, 1.0, 0.4, &mut rnd));
@@ -3185,7 +3262,7 @@ impl App {
                 [(0.39 + 0.075 * r * a.cos()) * sw, (0.745 + 0.095 * r * a.sin()) * sh, 0.6]
             })
             .collect();
-        out.push(Arc::new(Stroke { tool: Tool::Marker, color: 0xe5252a, size: 7.0, opacity: 0.45, pts: lp, pen: false }));
+        out.push(Arc::new(Stroke { tool: Tool::Marker, color: 0xe5252a, size: 7.0, opacity: 0.45, pts: lp, pen: false, angle: 70.0 }));
         self.doc.set(out);
         self.after_change();
     }

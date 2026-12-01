@@ -115,6 +115,10 @@ impl Tool {
     }
 }
 
+fn default_angle() -> f32 {
+    70.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Stroke {
     pub tool: Tool,
@@ -126,6 +130,8 @@ pub struct Stroke {
     /// Drawn with a real pen: the weight is pen pressure, so every pen follows it.
     #[serde(default)]
     pub pen: bool,
+    #[serde(default = "default_angle")]
+    pub angle: f32,
 }
 
 impl Stroke {
@@ -361,18 +367,22 @@ pub fn smooth_points(pts: &mut Vec<[f32; 3]>, eps: f32, passes: usize) {
     *pts = out;
 }
 
-/// Arabic calligraphy chisel-nib (Qalam) stroke: a flat angled nib (~70°) swept
+/// Unit axes `(nib_dir, nib_perp)` for a Qalam nib at `angle_deg` degrees.
+pub fn qalam_nib_axes(angle_deg: f32) -> ((f32, f32), (f32, f32)) {
+    let rad = angle_deg.to_radians();
+    let (nx, ny) = (rad.cos(), rad.sin());
+    ((nx, ny), (ny, -nx))
+}
+
+/// Arabic calligraphy chisel-nib (Qalam) stroke: a flat angled nib swept
 /// along the smoothed curve for crisp thick/thin transitions and angled ends.
-fn qalam_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32, pen: bool) -> Option<Path> {
+fn qalam_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32, pen: bool, angle_deg: f32) -> Option<Path> {
     let s = resample(pts, off, (size * 0.18).clamp(0.4, 2.0));
     let n = s.len();
     if n == 0 {
         return None;
     }
-    const NX: f32 = 0.34;
-    const NY: f32 = 0.94;
-    const TX: f32 = 0.94;
-    const TY: f32 = -0.34;
+    let ((nx_u, ny_u), (tx_u, ty_u)) = qalam_nib_axes(angle_deg);
     let push_quad = |pb: &mut PathBuilder, q: [(f32, f32); 4]| {
         let cross = (q[1].0 - q[0].0) * (q[2].1 - q[0].1) - (q[1].1 - q[0].1) * (q[2].0 - q[0].0);
         pb.move_to(q[0].0, q[0].1);
@@ -396,8 +406,8 @@ fn qalam_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32, pen: bool) -> Optio
     let mut pb = PathBuilder::new();
     for p in &s {
         let (hw, ht) = nib_at(*p);
-        let (nx, ny) = (NX * hw, NY * hw);
-        let (tx, ty) = (TX * ht, TY * ht);
+        let (nx, ny) = (nx_u * hw, ny_u * hw);
+        let (tx, ty) = (tx_u * ht, ty_u * ht);
         push_quad(
             &mut pb,
             [
@@ -416,10 +426,10 @@ fn qalam_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32, pen: bool) -> Optio
         push_quad(
             &mut pb,
             [
-                (a[0] - NX * hwa, a[1] - NY * hwa),
-                (a[0] + NX * hwa, a[1] + NY * hwa),
-                (b[0] + NX * hwb, b[1] + NY * hwb),
-                (b[0] - NX * hwb, b[1] - NY * hwb),
+                (a[0] - nx_u * hwa, a[1] - ny_u * hwa),
+                (a[0] + nx_u * hwa, a[1] + ny_u * hwa),
+                (b[0] + nx_u * hwb, b[1] + ny_u * hwb),
+                (b[0] - nx_u * hwb, b[1] - ny_u * hwb),
             ],
         );
     }
@@ -519,7 +529,7 @@ pub fn render(pm: &mut PixmapMut, s: &Stroke, tf: Transform, unit: f32, mask: Op
             }
         }
         Tool::Qalam => {
-            if let Some(path) = qalam_shape(&s.pts, off, w.max(min_w * 1.2), s.pen) {
+            if let Some(path) = qalam_shape(&s.pts, off, w.max(min_w * 1.2), s.pen, s.angle) {
                 pm.fill_path(&path, &solid(color(s.color, s.opacity)), FillRule::Winding, tf, mask);
             }
         }
