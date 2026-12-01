@@ -57,7 +57,7 @@ impl Tool {
             Tool::Eraser => "Eraser",
             Tool::Fineliner => "Fineliner",
             Tool::Brush => "Brush",
-            Tool::Qalam => "Qalam",
+            Tool::Qalam => "Arabic pen", // Nour's name for the Qalam (calligraphy chisel nib)
             Tool::Charcoal => "Charcoal",
             Tool::Line => "Line",
             Tool::Shape => "Shape",
@@ -116,7 +116,7 @@ impl Tool {
 }
 
 fn default_angle() -> f32 {
-    70.0
+    80.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,6 +132,18 @@ pub struct Stroke {
     pub pen: bool,
     #[serde(default = "default_angle")]
     pub angle: f32,
+    /// Arabic pen nib thickness in sheet px (0 = the old fixed 14 % of the width).
+    #[serde(default)]
+    pub nib_h: f32,
+    /// The Arabic pen's ink effect.
+    #[serde(default)]
+    pub fx: crate::inkfx::InkFx,
+    /// The Arabic pen's 3D relief (bump, light, shadow).
+    #[serde(default)]
+    pub relief: crate::inkfx::Relief,
+    /// The Arabic pen's twist, tapered ends and splatter.
+    #[serde(default)]
+    pub shape: crate::inkfx::Shape,
 }
 
 impl Stroke {
@@ -216,7 +228,7 @@ fn smooth(pts: &[[f32; 3]], off: (f32, f32)) -> Option<Path> {
 
 /// Points along the same smooth curve, about every `step` units, with the weight
 /// (pressure or speed) blended between the recorded points.
-fn resample(pts: &[[f32; 3]], off: (f32, f32), step: f32) -> Vec<[f32; 3]> {
+pub(crate) fn resample(pts: &[[f32; 3]], off: (f32, f32), step: f32) -> Vec<[f32; 3]> {
     let n = pts.len();
     let mut out = Vec::with_capacity(n * 4);
     for i in 0..n.saturating_sub(1) {
@@ -311,129 +323,307 @@ fn weighted_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32, lo: f32, taper_e
     pb.finish()
 }
 
-fn rdp_keep(pts: &[[f32; 3]], a: usize, b: usize, eps2: f32, keep: &mut [bool]) {
-    if b <= a + 1 {
-        return;
+/// Arc length along the stroke at every point.
+fn arc_lengths(pts: &[[f32; 3]]) -> Vec<f32> {
+    let mut s = vec![0.0f32; pts.len()];
+    for i in 1..pts.len() {
+        s[i] = s[i - 1] + ((pts[i][0] - pts[i - 1][0]).powi(2) + (pts[i][1] - pts[i - 1][1]).powi(2)).sqrt();
     }
-    let (ax, ay) = (pts[a][0], pts[a][1]);
-    let (bx, by) = (pts[b][0], pts[b][1]);
-    let (dx, dy) = (bx - ax, by - ay);
-    let len2 = dx * dx + dy * dy;
-    let mut best_i = a;
-    let mut best_d2 = -1.0f32;
-    for (i, p) in pts.iter().enumerate().take(b).skip(a + 1) {
-        let d2 = if len2 < 1e-6 {
-            (p[0] - ax).powi(2) + (p[1] - ay).powi(2)
-        } else {
-            let t = (((p[0] - ax) * dx + (p[1] - ay) * dy) / len2).clamp(0.0, 1.0);
-            let px = ax + dx * t;
-            let py = ay + dy * t;
-            (p[0] - px).powi(2) + (p[1] - py).powi(2)
-        };
-        if d2 > best_d2 {
-            best_d2 = d2;
-            best_i = i;
+    s
+}
+
+/// The stroke's two ends and its sharp turns (the teeth of س, the corner of د):
+/// points where the direction over 2.5r before and after changes by more than 70°.
+/// Measured over that distance so a trembling hand does not read as a corner.
+fn corner_flags(pts: &[[f32; 3]], s: &[f32], r: f32) -> Vec<bool> {
+    let n = pts.len();
+    let mut fixed = vec![false; n];
+    if n == 0 {
+        return fixed;
+    }
+    fixed[0] = true;
+    fixed[n - 1] = true;
+    if n < 3 {
+        return fixed;
+    }
+    let d = 2.5 * r;
+    let mut turn = vec![0.0f32; n];
+    let (mut j, mut k) = (0usize, 0usize);
+    for i in 1..n - 1 {
+        while j + 1 < i && s[i] - s[j + 1] >= d {
+            j += 1;
+        }
+        k = k.max(i + 1);
+        while k + 1 < n && s[k] - s[i] < d {
+            k += 1;
+        }
+        let a = (pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]);
+        let b = (pts[k][0] - pts[i][0], pts[k][1] - pts[i][1]);
+        let (la, lb) = ((a.0 * a.0 + a.1 * a.1).sqrt(), (b.0 * b.0 + b.1 * b.1).sqrt());
+        if la > 1e-4 && lb > 1e-4 {
+            turn[i] = ((a.0 * b.0 + a.1 * b.1) / (la * lb)).clamp(-1.0, 1.0).acos().to_degrees();
         }
     }
-    if best_d2 > eps2 && best_i > a && best_i < b {
-        keep[best_i] = true;
-        rdp_keep(pts, a, best_i, eps2, keep);
-        rdp_keep(pts, best_i, b, eps2, keep);
+    for i in 1..n - 1 {
+        if turn[i] > 70.0 && turn[i] >= turn[i - 1] && turn[i] > turn[i + 1] {
+            fixed[i] = true;
+        }
+    }
+    fixed
+}
+
+type V2 = (f32, f32);
+fn v_sub(a: V2, b: V2) -> V2 {
+    (a.0 - b.0, a.1 - b.1)
+}
+fn v_add(a: V2, b: V2) -> V2 {
+    (a.0 + b.0, a.1 + b.1)
+}
+fn v_mul(a: V2, k: f32) -> V2 {
+    (a.0 * k, a.1 * k)
+}
+fn v_dot(a: V2, b: V2) -> f32 {
+    a.0 * b.0 + a.1 * b.1
+}
+fn v_unit(a: V2) -> V2 {
+    let l = v_dot(a, a).sqrt();
+    if l > 1e-6 { (a.0 / l, a.1 / l) } else { (0.0, 0.0) }
+}
+fn bez_at(c: &[V2; 4], t: f32) -> V2 {
+    let m = 1.0 - t;
+    let (a, b, cc, d) = (m * m * m, 3.0 * m * m * t, 3.0 * m * t * t, t * t * t);
+    (c[0].0 * a + c[1].0 * b + c[2].0 * cc + c[3].0 * d, c[0].1 * a + c[1].1 * b + c[2].1 * cc + c[3].1 * d)
+}
+
+/// One cubic through `d` (Schneider's least-squares fit, Graphics Gems 1990) with
+/// the end tangents fixed: `t1` leaves the first point, `t2` points back into the
+/// curve from the last.
+fn bez_generate(d: &[V2], u: &[f32], t1: V2, t2: V2) -> [V2; 4] {
+    let (first, last) = (d[0], d[d.len() - 1]);
+    let (mut c00, mut c01, mut c11, mut x0, mut x1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (p, &t) in d.iter().zip(u) {
+        let m = 1.0 - t;
+        let (b0, b1, b2, b3) = (m * m * m, 3.0 * t * m * m, 3.0 * t * t * m, t * t * t);
+        let (a1, a2) = (v_mul(t1, b1), v_mul(t2, b2));
+        c00 += v_dot(a1, a1);
+        c01 += v_dot(a1, a2);
+        c11 += v_dot(a2, a2);
+        let tmp = v_sub(*p, v_add(v_mul(first, b0 + b1), v_mul(last, b2 + b3)));
+        x0 += v_dot(a1, tmp);
+        x1 += v_dot(a2, tmp);
+    }
+    let det = c00 * c11 - c01 * c01;
+    let (mut al, mut ar) = if det.abs() > 1e-12 { ((x0 * c11 - x1 * c01) / det, (c00 * x1 - c01 * x0) / det) } else { (0.0, 0.0) };
+    let seg = v_dot(v_sub(last, first), v_sub(last, first)).sqrt();
+    if al < 1e-6 * seg || ar < 1e-6 * seg {
+        al = seg / 3.0;
+        ar = seg / 3.0;
+    }
+    [first, v_add(first, v_mul(t1, al)), v_add(last, v_mul(t2, ar)), last]
+}
+
+/// Newton step that moves each parameter to the curve's nearest point.
+fn bez_reparam(c: &[V2; 4], d: &[V2], u: &mut [f32]) {
+    let q1 = [v_mul(v_sub(c[1], c[0]), 3.0), v_mul(v_sub(c[2], c[1]), 3.0), v_mul(v_sub(c[3], c[2]), 3.0)];
+    let q2 = [v_mul(v_sub(q1[1], q1[0]), 2.0), v_mul(v_sub(q1[2], q1[1]), 2.0)];
+    for (p, t) in d.iter().zip(u.iter_mut()) {
+        let m = 1.0 - *t;
+        let q = bez_at(c, *t);
+        let d1 = v_add(v_add(v_mul(q1[0], m * m), v_mul(q1[1], 2.0 * m * *t)), v_mul(q1[2], *t * *t));
+        let d2 = v_add(v_mul(q2[0], m), v_mul(q2[1], *t));
+        let diff = v_sub(q, *p);
+        let den = v_dot(d1, d1) + v_dot(diff, d2);
+        if den.abs() > 1e-9 {
+            *t = (*t - v_dot(diff, d1) / den).clamp(0.0, 1.0);
+        }
     }
 }
 
-/// Simplifies and smooths a stroke's control points while keeping its start and end fixed.
-pub fn smooth_points(pts: &mut Vec<[f32; 3]>, eps: f32, passes: usize) {
-    if pts.len() < 3 {
+/// Fits `d` with as few cubics as stay within `tol` of it; each piece is returned
+/// with the parameters of the points it covers (for carrying the pressure over).
+fn fit_cubics(d: &[V2], t1: V2, t2: V2, tol: f32, depth: u32, out: &mut Vec<([V2; 4], usize, Vec<f32>)>, base: usize) {
+    let n = d.len();
+    if n == 2 {
+        let l = v_dot(v_sub(d[1], d[0]), v_sub(d[1], d[0])).sqrt() / 3.0;
+        out.push(([d[0], v_add(d[0], v_mul(t1, l)), v_add(d[1], v_mul(t2, l)), d[1]], base, vec![0.0, 1.0]));
         return;
     }
-    let mut keep = vec![false; pts.len()];
-    keep[0] = true;
-    keep[pts.len() - 1] = true;
-    rdp_keep(pts, 0, pts.len() - 1, eps * eps, &mut keep);
-    let mut out: Vec<[f32; 3]> = pts.iter().zip(keep.iter()).filter(|(_, &k)| k).map(|(&p, _)| p).collect();
-    if out.len() < 3 {
-        *pts = out;
-        return;
-    }
-    for _ in 0..passes {
-        let prev = out.clone();
-        for i in 1..out.len() - 1 {
-            for k in 0..3 {
-                out[i][k] = 0.25 * prev[i - 1][k] + 0.5 * prev[i][k] + 0.25 * prev[i + 1][k];
+    let mut u: Vec<f32> = {
+        let mut acc = vec![0.0f32; n];
+        for i in 1..n {
+            acc[i] = acc[i - 1] + v_dot(v_sub(d[i], d[i - 1]), v_sub(d[i], d[i - 1])).sqrt();
+        }
+        let total = acc[n - 1].max(1e-6);
+        acc.iter().map(|a| a / total).collect()
+    };
+    let tol2 = tol * tol;
+    let worst = |c: &[V2; 4], u: &[f32]| {
+        let mut best = (0.0f32, n / 2);
+        for i in 1..n - 1 {
+            let e = v_sub(bez_at(c, u[i]), d[i]);
+            let e2 = v_dot(e, e);
+            if e2 >= best.0 {
+                best = (e2, i);
+            }
+        }
+        best
+    };
+    let mut c = bez_generate(d, &u, t1, t2);
+    let (mut err, mut split) = worst(&c, &u);
+    if err > tol2 && err < tol2 * 4.0 {
+        for _ in 0..4 {
+            bez_reparam(&c, d, &mut u);
+            c = bez_generate(d, &u, t1, t2);
+            (err, split) = worst(&c, &u);
+            if err <= tol2 {
+                break;
             }
         }
     }
-    *pts = out;
+    if err <= tol2 || depth > 24 {
+        out.push((c, base, u));
+        return;
+    }
+    let split = split.clamp(1, n - 2);
+    let tc = v_unit(v_sub(d[split - 1], d[split + 1]));
+    fit_cubics(&d[..=split], t1, tc, tol, depth + 1, out, base);
+    fit_cubics(&d[split..], v_mul(tc, -1.0), t2, tol, depth + 1, out, base + split);
 }
 
-/// Unit axes `(nib_dir, nib_perp)` for a Qalam nib at `angle_deg` degrees.
+/// Smooths a stroke the way vector calligraphy apps settle a drawn letter: its path
+/// is refitted with a few smooth curves that stay within `tol` of what was drawn,
+/// broken at the sharp turns so tooth tips and corners stay sharp. Only the small
+/// waves go; the letter keeps its shape. Returns the path sampled about every unit,
+/// with the pen pressure carried over.
+pub fn fit_curves(pts: &[[f32; 3]], tol: f32, reach: f32) -> Vec<[f32; 3]> {
+    let mut p: Vec<[f32; 3]> = Vec::with_capacity(pts.len());
+    for q in pts {
+        if p.last().is_none_or(|l: &[f32; 3]| (q[0] - l[0]).abs() + (q[1] - l[1]).abs() > 1e-3) {
+            p.push(*q);
+        }
+    }
+    let n = p.len();
+    if n < 3 {
+        return p;
+    }
+    let s = arc_lengths(&p);
+    let fixed = corner_flags(&p, &s, reach);
+    let d: Vec<V2> = p.iter().map(|q| (q[0], q[1])).collect();
+    // an end tangent read over a short stretch, not from the one nearest point
+    let tangent = |from: usize, towards_end: bool, stop: usize| -> V2 {
+        let want = (reach * 2.0).min(((s[stop] - s[from]).abs()) / 3.0).max(1e-3);
+        let mut j = from;
+        loop {
+            let next = if towards_end { j + 1 } else { j.wrapping_sub(1) };
+            if (towards_end && next > stop) || (!towards_end && (j == 0 || next < stop)) {
+                break;
+            }
+            j = next;
+            if (s[j] - s[from]).abs() >= want {
+                break;
+            }
+        }
+        v_unit(v_sub(d[j], d[from]))
+    };
+    let mut pieces: Vec<([V2; 4], usize, Vec<f32>)> = vec![];
+    let mut a = 0usize;
+    for b in 1..n {
+        if !fixed[b] {
+            continue;
+        }
+        let t1 = tangent(a, true, b);
+        let t2 = tangent(b, false, a);
+        fit_cubics(&d[a..=b], t1, t2, tol, 0, &mut pieces, a);
+        a = b;
+    }
+    let mut out: Vec<[f32; 3]> = vec![];
+    for (c, base, u) in &pieces {
+        let len = (v_dot(v_sub(c[1], c[0]), v_sub(c[1], c[0])).sqrt()
+            + v_dot(v_sub(c[2], c[1]), v_sub(c[2], c[1])).sqrt()
+            + v_dot(v_sub(c[3], c[2]), v_sub(c[3], c[2])).sqrt())
+        .max(1e-3);
+        let k = len.ceil().max(1.0) as usize;
+        for j in 0..k {
+            let t = j as f32 / k as f32;
+            let (x, y) = bez_at(c, t);
+            // pressure: between the drawn points whose parameters bracket t
+            let i = u.partition_point(|&v| v <= t).clamp(1, u.len() - 1);
+            let (u0, u1) = (u[i - 1], u[i]);
+            let f = if u1 > u0 { ((t - u0) / (u1 - u0)).clamp(0.0, 1.0) } else { 0.0 };
+            let pr = p[base + i - 1][2] + (p[base + i][2] - p[base + i - 1][2]) * f;
+            out.push([x, y, pr]);
+        }
+    }
+    out.push(p[n - 1]);
+    out
+}
+
+/// Unit axes `(nib_dir, nib_perp)` for a Qalam nib at `angle_deg` degrees, measured
+/// the way calligraphers give a pen angle: from the writing line, counter-clockwise,
+/// so 80° is a nib rising to the right ("/"). The sheet's y runs downwards.
 pub fn qalam_nib_axes(angle_deg: f32) -> ((f32, f32), (f32, f32)) {
     let rad = angle_deg.to_radians();
-    let (nx, ny) = (rad.cos(), rad.sin());
-    ((nx, ny), (ny, -nx))
+    let (nx, ny) = (rad.cos(), -rad.sin());
+    ((nx, ny), (-ny, nx))
 }
 
-/// Arabic calligraphy chisel-nib (Qalam) stroke: a flat angled nib swept
-/// along the smoothed curve for crisp thick/thin transitions and angled ends.
-fn qalam_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32, pen: bool, angle_deg: f32) -> Option<Path> {
-    let s = resample(pts, off, (size * 0.18).clamp(0.4, 2.0));
-    let n = s.len();
-    if n == 0 {
-        return None;
+/// How far (sheet units) the Smooth button lets a Qalam path move: about a tenth of
+/// the nib, so the letter keeps its shape (see fit_curves).
+pub fn qalam_fit_tol(size: f32) -> f32 {
+    (size * 0.1).clamp(0.8, 3.0)
+}
+
+/// How far (sheet units) the Qalam's own smoothing reaches for a nib of `size`.
+pub fn qalam_steady_reach(size: f32) -> f32 {
+    (size * 0.2).clamp(1.0, 4.0)
+}
+
+/// Takes the hand's tremble out of a stroke without rounding it off: each point
+/// moves to the weighted average of its neighbours within `r` along the stroke.
+/// The window is symmetric and narrows to nothing at the two ends and at sharp
+/// turns (the teeth of س, the corner of د), so those stay exactly where they were
+/// drawn. Light enough to run on every frame, so the letter looks the same while
+/// drawing and after the pen lifts.
+pub fn steady(pts: &[[f32; 3]], r: f32) -> Vec<[f32; 3]> {
+    let n = pts.len();
+    if n < 3 || r <= 0.0 {
+        return pts.to_vec();
     }
-    let ((nx_u, ny_u), (tx_u, ty_u)) = qalam_nib_axes(angle_deg);
-    let push_quad = |pb: &mut PathBuilder, q: [(f32, f32); 4]| {
-        let cross = (q[1].0 - q[0].0) * (q[2].1 - q[0].1) - (q[1].1 - q[0].1) * (q[2].0 - q[0].0);
-        pb.move_to(q[0].0, q[0].1);
-        if cross >= 0.0 {
-            pb.line_to(q[1].0, q[1].1);
-            pb.line_to(q[2].0, q[2].1);
-            pb.line_to(q[3].0, q[3].1);
-        } else {
-            pb.line_to(q[3].0, q[3].1);
-            pb.line_to(q[2].0, q[2].1);
-            pb.line_to(q[1].0, q[1].1);
+    let s = arc_lengths(pts);
+    let fixed = corner_flags(pts, &s, r);
+    let mut out = pts.to_vec();
+    let mut a = 0usize;
+    for b in 1..n {
+        if !fixed[b] {
+            continue;
         }
-        pb.close();
-    };
-    let nib_at = |p: [f32; 3]| {
-        let w_scale = if pen { 0.75 + 0.25 * p[2].clamp(0.0, 1.0) } else { 1.0 };
-        let hw = size * 0.5 * w_scale;
-        let ht = (hw * 0.14).max(0.45);
-        (hw, ht)
-    };
-    let mut pb = PathBuilder::new();
-    for p in &s {
-        let (hw, ht) = nib_at(*p);
-        let (nx, ny) = (nx_u * hw, ny_u * hw);
-        let (tx, ty) = (tx_u * ht, ty_u * ht);
-        push_quad(
-            &mut pb,
-            [
-                (p[0] - nx - tx, p[1] - ny - ty),
-                (p[0] + nx - tx, p[1] + ny - ty),
-                (p[0] + nx + tx, p[1] + ny + ty),
-                (p[0] - nx + tx, p[1] - ny + ty),
-            ],
-        );
+        for i in a + 1..b {
+            let h = (3.0 * r).min(s[i] - s[a]).min(s[b] - s[i]);
+            if h < 1e-3 {
+                continue;
+            }
+            let sig = r.min(h / 2.0).max(1e-3);
+            let (mut wx, mut wy, mut wt) = (0.0f32, 0.0f32, 0.0f32);
+            let mut q = i;
+            while q > a && s[i] - s[q - 1] <= h {
+                q -= 1;
+            }
+            while q <= b && s[q] - s[i] <= h {
+                let ds = s[q] - s[i];
+                let w = (-(ds * ds) / (2.0 * sig * sig)).exp();
+                wx += pts[q][0] * w;
+                wy += pts[q][1] * w;
+                wt += w;
+                q += 1;
+            }
+            if wt > 0.0 {
+                out[i][0] = wx / wt;
+                out[i][1] = wy / wt;
+            }
+        }
+        a = b;
     }
-    for i in 0..n.saturating_sub(1) {
-        let a = s[i];
-        let b = s[i + 1];
-        let (hwa, _) = nib_at(a);
-        let (hwb, _) = nib_at(b);
-        push_quad(
-            &mut pb,
-            [
-                (a[0] - nx_u * hwa, a[1] - ny_u * hwa),
-                (a[0] + nx_u * hwa, a[1] + ny_u * hwa),
-                (b[0] + nx_u * hwb, b[1] + ny_u * hwb),
-                (b[0] - nx_u * hwb, b[1] - ny_u * hwb),
-            ],
-        );
-    }
-    pb.finish()
+    out
 }
 
 fn segment(a: [f32; 3], b: [f32; 3], off: (f32, f32)) -> Option<Path> {
@@ -529,9 +719,8 @@ pub fn render(pm: &mut PixmapMut, s: &Stroke, tf: Transform, unit: f32, mask: Op
             }
         }
         Tool::Qalam => {
-            if let Some(path) = qalam_shape(&s.pts, off, w.max(min_w * 1.2), s.pen, s.angle) {
-                pm.fill_path(&path, &solid(color(s.color, s.opacity)), FillRule::Winding, tf, mask);
-            }
+            let nib_h = if s.nib_h > 0.0 { s.nib_h.max(min_w * 0.6) } else { 0.0 };
+            crate::inkfx::render_qalam(pm, s, tf, mask, off, w.max(min_w * 1.2), nib_h);
         }
         Tool::Shape => {
             let a = s.pts[0];

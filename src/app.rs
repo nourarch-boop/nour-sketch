@@ -13,24 +13,32 @@ use crate::colours;
 use crate::doc::{Doc, Paper, Picture, PictureSave, SheetFile, SheetSize};
 use crate::draw::*;
 use crate::icons;
+use crate::inkfx::{InkFx, Relief, Shape, PRESETS};
 use crate::knob;
 use crate::store::{self, Settings, ToolSave};
 use crate::stroke::{self, point_in_poly, Grain, Stroke, Tool};
 use crate::text::{Fonts, Weight};
 use crate::theme::{Look, Pal};
 
-pub const TB: f32 = 52.0; // top bar
-pub const SH: f32 = 58.0; // bottom strip
+pub const TB: f32 = 58.0; // top bar
+pub const SH: f32 = 72.0; // bottom strip (a row of mini knobs)
+/// The height of buttons and switches in the bars.
+const CTL_H: f32 = 34.0;
 pub const KR: f32 = 74.0; // knob radius
-pub const RS: f32 = 118.0; // satellites' distance from the knob centre
-pub const SR: f32 = 21.0; // satellite radius
+// The twelve tool satellites float round the knob with clear air between them
+// (about 8 pt, 5–6 pt beside the enlarged one in use), on an arc from about
+// 7 o'clock over the top to Colour at about 2 o'clock, as in Nour's sketch.
+pub const RS: f32 = 126.0; // satellites' distance from the knob centre
+pub const SR: f32 = 19.0; // satellite radius
 pub const KCOL: f32 = 300.0; // room kept on the right for the knob
 const ZMIN: f32 = 0.1;
 const ZMAX: f32 = 8.0;
-const BASE: f32 = 204.0; // first satellite, about 7 o'clock
-const STEP: f32 = 20.0; // one click per tool
+const BASE: f32 = 200.0; // first satellite, about 7 o'clock
+const STEP: f32 = 21.0; // one click per tool
 pub const FMTS: [&str; 3] = ["jpg", "png", "tiff"];
 const SEL_BLUE: u32 = 0x378ef0;
+/// Length of the Qalam's stabiliser string, in screen points (see add_point).
+const QALAM_STRING: f32 = 6.0;
 const SIZES: [f32; 16] = [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 20.0, 24.0, 32.0, 48.0];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -46,6 +54,10 @@ pub enum Hit {
     Sat(usize),
     Value(u8),
     Chip(usize),
+    /// One of the Arabic pen's inks in the ring round the left knob.
+    FxChip(usize),
+    /// One of the Arabic pen's presets in the ring round the left knob.
+    PresetChip(usize),
     Field,
     Fmt(usize),
     Dpi(u32),
@@ -70,6 +82,10 @@ pub struct ToolSet {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LeftKnob {
+    /// The Arabic pen's nib: width (its long side) and height (its thickness),
+    /// two small knobs side by side on top of Angle.
+    NibW,
+    NibH,
     Angle,
     Opacity,
     Size,
@@ -77,16 +93,30 @@ enum LeftKnob {
     Zoom,
 }
 
+/// Where the left knobs sit, indexed by `LeftKnob::idx`; `k` is how far each knob
+/// is scaled down to fit the window height (1 = full size). A knob that is not
+/// shown (the Arabic pen's three while another tool is chosen) has `shown` false.
+struct LeftStack {
+    col: f32,
+    x: [f32; 7],
+    cy: [f32; 7],
+    r: [f32; 7],
+    k: [f32; 7],
+    shown: [bool; 7],
+}
+
 impl LeftKnob {
-    const ALL: [LeftKnob; 5] = [LeftKnob::Angle, LeftKnob::Opacity, LeftKnob::Size, LeftKnob::Colour, LeftKnob::Zoom];
+    const ALL: [LeftKnob; 7] = [LeftKnob::NibW, LeftKnob::NibH, LeftKnob::Angle, LeftKnob::Opacity, LeftKnob::Size, LeftKnob::Colour, LeftKnob::Zoom];
 
     fn idx(self) -> usize {
         match self {
-            LeftKnob::Angle => 0,
-            LeftKnob::Opacity => 1,
-            LeftKnob::Size => 2,
-            LeftKnob::Colour => 3,
-            LeftKnob::Zoom => 4,
+            LeftKnob::NibW => 0,
+            LeftKnob::NibH => 1,
+            LeftKnob::Angle => 2,
+            LeftKnob::Opacity => 3,
+            LeftKnob::Size => 4,
+            LeftKnob::Colour => 5,
+            LeftKnob::Zoom => 6,
         }
     }
 }
@@ -98,11 +128,13 @@ enum Drag {
     /// Turning one of the knobs on the left; `val` follows the setting smoothly while turning.
     Zoom { which: LeftKnob, c: (f32, f32), last: f32, total: f32, val: f32 },
     Draw,
+    /// Sliding on the Smooth button: right smoother, left gentler (from x0).
+    SmoothSlide { x0: f32, moved: bool },
     Pan,
     Lasso,
     Move { start: (f32, f32) },
     /// Press on a value and slide left or right to change it.
-    Scrub { k: u8, x0: f32, v0: f32, moved: bool },
+    Scrub { k: u8, x0: f32, y0: f32, v0: f32, moved: bool },
     /// Moving or resizing a pasted picture; `rect` is where it started (sheet units).
     PicMove { id: u64, start: (f32, f32), rect: (f32, f32, f32, f32) },
     PicResize { id: u64, corner: u8, rect: (f32, f32, f32, f32) },
@@ -125,10 +157,28 @@ pub enum KnobMode {
     Colour,
     PicOpacity,
     Angle,
+    NibWidth,
+    NibHeight,
+    /// The Arabic pen's ink effect and its 3D: bump, light, shadow.
+    Effect,
+    Preset,
+    /// How far the Arabic pen's nib rolls with the stroke's turns.
+    Rotate,
+    /// How long the stroke's smooth narrow finish is (in nib widths).
+    EndTaper,
+    /// The height of the light grey rows ruled on the sheet.
+    Rows,
+    Bump,
+    Light,
+    Shadow,
 }
 
 const RING_N: usize = 16;
 const RING_STEP: f32 = 18.0;
+/// Spacing of the ink previews round the left knob (over 270°).
+const FX_STEP: f32 = 270.0 / (InkFx::ALL.len() - 1) as f32;
+/// Spacing of the preset previews round the left knob (over 270°).
+const PRESET_STEP: f32 = 270.0 / (PRESETS.len() - 1) as f32;
 
 /// Finger touches (touchscreens such as the Asus Flow Z13). The pen arrives as a
 /// pointer and draws; fingers move, zoom, undo and press the controls.
@@ -181,6 +231,8 @@ pub enum Cursor {
     Grab,
     Grabbing,
     Crosshair,
+    /// No system pointer: the app draws its own (the Qalam's nib).
+    Hidden,
     Text,
     Move,
     Scrub,
@@ -256,8 +308,32 @@ pub struct App {
     cache_key: Option<CacheKey>,
     mask: Option<Mask>,
     knob_img: Option<(Pixmap, f32)>,
-    zoom_img: [Option<(Pixmap, f32, f32)>; 5],
+    zoom_img: [Option<(Pixmap, f32, f32)>; 7],
     pub qalam_angle: f32,
+    /// The Arabic pen's nib thickness (sheet px); its width is the pen's size.
+    pub qalam_nib_h: f32,
+    /// The Arabic pen's ink effect for new strokes.
+    pub qalam_fx: InkFx,
+    /// The Arabic pen's 3D relief for new strokes.
+    pub qalam_relief: Relief,
+    /// The Arabic pen's twist, tapered ends and splatter for new strokes.
+    pub qalam_shape: Shape,
+    /// Small previews of each ink for the ring round the knob: (ink, scale, angle, pixmaps).
+    fx_previews: Option<(u32, f32, f32, Vec<Pixmap>)>,
+    /// The Arabic pen stroke as it was when a slide on Smooth began, and the strength
+    /// being shown while sliding (0 … 1).
+    smooth_orig: Option<Vec<[f32; 3]>>,
+    smooth_strength: Option<f32>,
+    /// The height of the light grey rows ruled on the sheet (sheet px; 0 = none).
+    pub rows: f32,
+    /// The mini knobs' puck, drawn once per size and scale: (pixmap, scale, radius).
+    mini_puck: Option<(Pixmap, f32, f32)>,
+    /// How crowded the bottom row is: 0 roomy, 1 tighter padding, 2 short labels too.
+    strip_tight: u8,
+    /// Previews of the presets (they carry their own colours): (scale, paper, pixmaps).
+    preset_previews: Option<(f32, u32, Vec<Pixmap>)>,
+    /// The preset last applied (shown while nothing has been changed since).
+    last_preset: usize,
     /// Zoom knob on the left: 0 = none, 1 = twin (same size as the Tool Knob), 2 = small.
     pub zoom_style: u8,
     pub knob_mode: KnobMode,
@@ -273,6 +349,8 @@ pub struct App {
     last_save: Instant,
     pub request: Option<Request>,
     pub test: bool,
+    /// Test renders normally leave out the drawn pointer; the `pointer` step shows it.
+    pub test_pointer: bool,
     tch: Touches,
     /// The picture just pasted: shown with a frame and corner handles until Done.
     pub placing: Option<u64>,
@@ -467,6 +545,57 @@ fn ang(x: f32, y: f32, cx: f32, cy: f32) -> f32 {
     (x - cx).atan2(-(y - cy)).to_degrees()
 }
 
+/// What a mini knob's puck shows: its dot (a number), an ink jewel, or a preview of
+/// an Arabic pen ink or preset.
+#[derive(Clone, Copy)]
+enum Face {
+    Dot,
+    Ink(u32),
+    Fx(usize),
+    Preset(usize),
+}
+
+/// Shorter names for the bottom row's settings when the row is crowded.
+fn short_label(l: &str) -> &str {
+    match l {
+        "OPACITY" => "OPAC",
+        "PRESET" => "SET",
+        "EFFECT" => "FX",
+        "ROTATE" => "ROT",
+        "SHADOW" => "SHAD",
+        other => other,
+    }
+}
+
+/// Where a slide on Smooth starts: the strength one press gives (see smooth_tol).
+const SMOOTH_START: f32 = 0.51;
+
+/// How far (sheet units) a smoothing of strength `st` (0 … 1) lets an Arabic pen path
+/// move: grows with the square, so the gentle end is fine-grained. At SMOOTH_START it
+/// equals the single press (a tenth of the nib).
+fn smooth_tol(size: f32, st: f32) -> f32 {
+    (size * 0.38 * st * st).max(0.05)
+}
+
+/// The tallest row the LINES setting goes to (sheet px).
+const ROWS_MAX: f32 = 200.0;
+
+/// The LINES setting as words: Off, or the row height.
+fn rows_text(v: f32) -> String {
+    if v <= 0.0 { "Off".to_string() } else { format!("{} px", v.round() as i32) }
+}
+
+/// The END setting as words: Off, or the finish's length in nib widths.
+fn end_text(v: f32) -> String {
+    if v <= 0.0 {
+        "Off".to_string()
+    } else if (v - v.round()).abs() < 0.05 {
+        format!("{} nibs", v.round() as i32)
+    } else {
+        format!("{:.1} nibs", v)
+    }
+}
+
 pub fn fmt_size(v: f32) -> String {
     if (v - v.round()).abs() < 0.05 {
         format!("{} px", v.round() as i32)
@@ -533,8 +662,20 @@ impl App {
             cache_key: None,
             mask: None,
             knob_img: None,
-            zoom_img: [None, None, None, None, None],
-            qalam_angle: 70.0,
+            zoom_img: [None, None, None, None, None, None, None],
+            qalam_angle: st.qalam_angle.unwrap_or(80.0).clamp(0.0, 180.0),
+            qalam_nib_h: st.qalam_nib_h.unwrap_or(2.5).clamp(0.2, 12.0),
+            qalam_fx: st.qalam_fx.as_deref().and_then(InkFx::from_key).unwrap_or(InkFx::Plain),
+            qalam_relief: st.qalam_relief.unwrap_or_default(),
+            qalam_shape: st.qalam_shape.unwrap_or_default(),
+            fx_previews: None,
+            strip_tight: 0,
+            mini_puck: None,
+            smooth_orig: None,
+            smooth_strength: None,
+            rows: st.rows.unwrap_or(0.0).clamp(0.0, ROWS_MAX),
+            preset_previews: None,
+            last_preset: 0,
             zoom_style: 1,
             knob_mode: KnobMode::Zoom,
             recent: vec![],
@@ -549,6 +690,7 @@ impl App {
             last_save: Instant::now(),
             request: None,
             test: false,
+            test_pointer: false,
             tch: Touches { pts: vec![], mode: TouchMode::None, t0: None, travel: 0.0, max: 0, was_ui: false },
             placing: None,
             pic_live: None,
@@ -576,29 +718,85 @@ impl App {
         ((self.w - 150.0).round(), (self.h - SH - 152.0).round())
     }
 
-    /// Centre, radius and left column width for one of the five stacked left knobs
-    /// (Angle at top, Opacity, Size, Colour, and Zoom at the bottom).
-    fn left_knob_geom(&self, which: LeftKnob) -> Option<((f32, f32), f32, f32)> {
-        let (cx, r_zoom, col, bottom_pad, dy_color, dy_size, dy_opacity, dy_angle, r_color, r_size, r_opacity, r_angle) = match self.zoom_style {
-            1 => (150.0, KR, 290.0, 152.0, 184.0, 150.0, 120.0, 120.0, 54.0, 40.0, 40.0, 40.0),
-            2 => (112.0, 50.0, 214.0, 118.0, 128.0, 106.0, 86.0, 86.0, 38.0, 30.0, 30.0, 30.0),
+    /// The five stacked left knobs (Angle at top, Opacity, Size, Colour, Zoom at the
+    /// bottom), laid out so they never overlap: each knob keeps room for its scale
+    /// numbers (or, for Colour, its ring of colours). When the window is too short
+    /// the four upper knobs shrink together (down to 55 %); only after that does the
+    /// Zoom knob shrink too, so on most screens it stays the Tool Knob's twin.
+    fn left_stack(&self) -> Option<LeftStack> {
+        let (cx, col, bottom_pad, r0) = match self.zoom_style {
+            1 => (150.0, 290.0, 152.0, [32.0, 32.0, 40.0, 40.0, 40.0, 54.0, KR]),
+            2 => (112.0, 214.0, 118.0, [24.0, 24.0, 30.0, 30.0, 30.0, 38.0, 50.0]),
             _ => return None,
         };
+        let arabic = self.tool() == Tool::Qalam;
+        // room above and below each knob's centre at full size (see draw_one_left_knob)
+        let ext = |i: usize| -> (f32, f32) {
+            let r = r0[i];
+            if i == LeftKnob::Colour.idx() {
+                let (off, chip) = if r < 50.0 { (20.0, 13.0) } else { (28.0, 15.5) };
+                (r + off + chip, (r + off) * 0.707 + chip)
+            } else if i == LeftKnob::Zoom.idx() && r >= KR {
+                (r + 34.0, r)
+            } else {
+                (r + 24.0, r.max((r + 19.0) * 0.707 + 5.0))
+            }
+        };
+        let gap = 8.0;
         let cy_zoom = (self.h - SH - bottom_pad).round();
-        let avail = (cy_zoom - (TB + r_angle + 22.0)).max(160.0);
-        let total_dy = dy_color + dy_size + dy_opacity + dy_angle;
-        let scale = if total_dy > avail { avail / total_dy } else { 1.0 };
-        let cy_color = (cy_zoom - dy_color * scale).round();
-        let cy_size = (cy_color - dy_size * scale).round();
-        let cy_opacity = (cy_size - dy_opacity * scale).round();
-        let cy_angle = (cy_opacity - dy_angle * scale).round();
-        match which {
-            LeftKnob::Angle => Some(((cx, cy_angle), r_angle, col)),
-            LeftKnob::Opacity => Some(((cx, cy_opacity), r_opacity, col)),
-            LeftKnob::Size => Some(((cx, cy_size), r_size, col)),
-            LeftKnob::Colour => Some(((cx, cy_color), r_color, col)),
-            LeftKnob::Zoom => Some(((cx, cy_zoom), r_zoom, col)),
+        let avail = cy_zoom - (TB + 10.0);
+        // (with the Arabic pen, room for its ring of inks round the Zoom knob)
+        let zoom_above = ext(LeftKnob::Zoom.idx()).0 + if arabic { 18.0 } else { 0.0 };
+        // the knobs above Zoom, bottom to top; Width and Height share one row
+        let mut rows: Vec<Vec<LeftKnob>> = vec![vec![LeftKnob::Colour], vec![LeftKnob::Size], vec![LeftKnob::Opacity]];
+        if arabic {
+            rows.push(vec![LeftKnob::Angle]);
+            rows.push(vec![LeftKnob::NibW, LeftKnob::NibH]);
         }
+        let upper: f32 = rows.iter().map(|row| ext(row[0].idx()).0 + ext(row[0].idx()).1 + gap).sum();
+        let k = ((avail - zoom_above) / upper).clamp(0.55, 1.0);
+        let kz = ((avail - upper * k) / zoom_above).clamp(0.55, 1.0);
+        let mut st = LeftStack { col, x: [cx; 7], cy: [0.0; 7], r: [0.0; 7], k: [k, k, k, k, k, k, kz], shown: [false; 7] };
+        let z = LeftKnob::Zoom.idx();
+        st.cy[z] = cy_zoom;
+        st.r[z] = r0[z] * kz;
+        st.shown[z] = true;
+        let mut y = cy_zoom - zoom_above * kz;
+        for row in &rows {
+            let (above, below) = ext(row[0].idx());
+            let c = (y - (gap + below) * k).round();
+            // side by side: far enough apart for each one's scale numbers
+            let dx = if row.len() == 2 { (r0[row[0].idx()] + 30.0) * k } else { 0.0 };
+            for (j, which) in row.iter().enumerate() {
+                let i = which.idx();
+                st.cy[i] = c;
+                st.r[i] = r0[i] * k;
+                st.x[i] = (cx + if row.len() == 2 { if j == 0 { -dx } else { dx } } else { 0.0 }).round();
+                st.shown[i] = true;
+            }
+            y = c - above * k;
+        }
+        Some(st)
+    }
+
+    /// Centre, radius and left column width of a left knob (None while it is not shown).
+    fn left_knob_geom(&self, which: LeftKnob) -> Option<((f32, f32), f32, f32)> {
+        let st = self.left_stack()?;
+        let i = which.idx();
+        st.shown[i].then_some(((st.x[i], st.cy[i]), st.r[i], st.col))
+    }
+
+    /// The left knob under (x, y), allowing `margin` around each; the nearest wins
+    /// where the margins of two knobs meet.
+    fn left_knob_near(&self, x: f32, y: f32, margin: f32) -> Option<LeftKnob> {
+        let st = self.left_stack()?;
+        LeftKnob::ALL
+            .into_iter()
+            .filter(|w| st.shown[w.idx()])
+            .map(|w| (w, dist(x, y, st.x[w.idx()], st.cy[w.idx()]) - st.r[w.idx()]))
+            .filter(|(_, d)| *d <= margin)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(w, _)| w)
     }
 
     /// The zoom knob's centre, radius and the width kept free for it on the left.
@@ -608,8 +806,10 @@ impl App {
 
     fn fit_area(&self) -> (f32, f32, f32, f32) {
         let right = if self.w - KCOL >= 520.0 { KCOL } else { 0.0 };
+        // the left column holds five knobs top to bottom, so it is kept free of the
+        // sheet down to a narrower work area than the single knob on the right
         let left = match self.zoom_geom() {
-            Some((_, _, col)) if self.w - right - col >= 520.0 => col,
+            Some((_, _, col)) if self.w - right - col >= 420.0 => col,
             _ => 0.0,
         };
         (left, TB, self.w - right - left, self.h - TB - SH)
@@ -672,7 +872,15 @@ impl App {
     /// Which bottom-row setting the left knob is holding (0 size, 1 opacity, 2 picture opacity, 3 colour).
     fn armed_k(&self) -> Option<u8> {
         match self.knob_mode {
-            KnobMode::Zoom | KnobMode::Angle => None,
+            KnobMode::Zoom | KnobMode::Angle | KnobMode::NibWidth | KnobMode::NibHeight => None,
+            KnobMode::Effect => Some(4),
+            KnobMode::Preset => Some(8),
+            KnobMode::Rotate => Some(9),
+            KnobMode::EndTaper => Some(10),
+            KnobMode::Rows => Some(11),
+            KnobMode::Bump => Some(5),
+            KnobMode::Light => Some(6),
+            KnobMode::Shadow => Some(7),
             KnobMode::Size => Some(0),
             KnobMode::Opacity => Some(1),
             KnobMode::PicOpacity => Some(2),
@@ -686,11 +894,158 @@ impl App {
             0 => KnobMode::Size,
             1 => KnobMode::Opacity,
             2 => KnobMode::PicOpacity,
+            4 => KnobMode::Effect,
+            8 => KnobMode::Preset,
+            9 => KnobMode::Rotate,
+            10 => KnobMode::EndTaper,
+            11 => KnobMode::Rows,
+            5 => KnobMode::Bump,
+            6 => KnobMode::Light,
+            7 => KnobMode::Shadow,
             _ => KnobMode::Colour,
         };
         self.knob_mode = if self.knob_mode == m { KnobMode::Zoom } else { m };
         if self.knob_mode == KnobMode::Colour {
             self.refresh_chips();
+        }
+        self.dirty = true;
+    }
+
+    /// Draws (once, then on ink, zoom-scale or angle changes) a small round preview of
+    /// every Arabic pen ink: a short swash on the paper colour, in the current ink.
+    fn ensure_fx_previews(&mut self, radius: f32) {
+        let s = self.scale;
+        // (the paper colour is folded into the ink part of the key)
+        let key = (self.ink ^ self.doc.paper.rgb().rotate_left(7), s * radius, self.qalam_angle);
+        if self.fx_previews.as_ref().is_some_and(|(i, sr, a, _)| (*i, *sr, *a) == key) {
+            return;
+        }
+        let d = (radius * 2.0 * s).ceil().max(8.0) as u32;
+        let df = d as f32;
+        let mut imgs = Vec::with_capacity(InkFx::ALL.len());
+        for f in InkFx::ALL {
+            let Some(mut pm) = Pixmap::new(d, d) else { continue };
+            let Some(mut mask) = Mask::new(d, d) else { continue };
+            if let Some(c) = PathBuilder::from_circle(df / 2.0, df / 2.0, df / 2.0 - 0.5) {
+                mask.fill_path(&c, FillRule::Winding, true, Transform::identity());
+                let mut paint = solid(color(self.doc.paper.rgb(), 1.0));
+                paint.anti_alias = true;
+                pm.fill_path(&c, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            // one broad stroke across the disc (the nib moving broadside, so each ink's
+            // texture shows), in preview pixels
+            let pts: Vec<[f32; 3]> = (0..=40)
+                .map(|i| {
+                    let t = i as f32 / 40.0;
+                    [df * (0.9 - 0.8 * t), df * (0.6 - 0.18 * t - 0.12 * (t * std::f32::consts::PI).sin()), 0.6]
+                })
+                .collect();
+            let st = Stroke {
+                tool: Tool::Qalam,
+                color: self.ink,
+                size: df * 0.5,
+                opacity: 1.0,
+                pts,
+                pen: false,
+                angle: self.qalam_angle,
+                nib_h: df * 0.08,
+                fx: f,
+                relief: Relief::default(),
+                shape: Shape::default(),
+            };
+            stroke::render(&mut pm.as_mut(), &st, Transform::identity(), 1.0, Some(&mask), &mut self.grain, (0.0, 0.0));
+            imgs.push(pm);
+        }
+        self.fx_previews = Some((key.0, key.1, key.2, imgs));
+    }
+
+    /// Sets the Arabic pen up as preset i: nib, ink effect, 3D, shape, colour, opacity.
+    pub fn apply_preset(&mut self, i: usize) {
+        let Some(pr) = PRESETS.get(i) else { return };
+        let q = Tool::Qalam.index();
+        self.sets[q].size = pr.nib_w;
+        self.sets[q].opacity = pr.opacity;
+        self.qalam_nib_h = pr.nib_h;
+        self.qalam_angle = pr.angle;
+        self.qalam_fx = pr.fx;
+        self.qalam_relief = pr.relief;
+        // rotation stays as the writer set it (presets never turn it on)
+        self.qalam_shape = Shape { twist: self.qalam_shape.twist, ..pr.shape };
+        self.set_ink(pr.ink, pr.ink_name);
+        self.last_preset = i;
+        self.status = format!("Preset: {}.", pr.name);
+        self.dirty = true;
+        self.save_settings();
+    }
+
+    /// The preset the Arabic pen is set up as now, if it still matches one.
+    fn current_preset(&self) -> Option<usize> {
+        let q = Tool::Qalam.index();
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        PRESETS.iter().position(|pr| {
+            near(self.sets[q].size, pr.nib_w)
+                && self.sets[q].opacity == pr.opacity
+                && near(self.qalam_nib_h, pr.nib_h)
+                && near(self.qalam_angle, pr.angle)
+                && self.qalam_fx == pr.fx
+                && self.qalam_relief == pr.relief
+                && Shape { twist: 0.0, ..self.qalam_shape } == Shape { twist: 0.0, ..pr.shape }
+                && self.ink == pr.ink
+        })
+    }
+
+    /// Previews of every preset for the ring round the knob: each draws a short
+    /// stroke in its own nib, ink, colour and 3D.
+    fn ensure_preset_previews(&mut self, radius: f32) {
+        let s = self.scale;
+        let paper = self.doc.paper.rgb();
+        if self.preset_previews.as_ref().is_some_and(|(sr, pp, _)| *sr == s * radius && *pp == paper) {
+            return;
+        }
+        let d = (radius * 2.0 * s).ceil().max(8.0) as u32;
+        let df = d as f32;
+        let mut imgs = Vec::with_capacity(PRESETS.len());
+        for pr in PRESETS.iter() {
+            let Some(mut pm) = Pixmap::new(d, d) else { continue };
+            let Some(mut mask) = Mask::new(d, d) else { continue };
+            if let Some(c) = PathBuilder::from_circle(df / 2.0, df / 2.0, df / 2.0 - 0.5) {
+                mask.fill_path(&c, FillRule::Winding, true, Transform::identity());
+                pm.fill_path(&c, &solid(color(paper, 1.0)), FillRule::Winding, Transform::identity(), None);
+            }
+            // a curving stroke across the disc, scaled so the nib's proportions read
+            let pts: Vec<[f32; 3]> = (0..=48)
+                .map(|i| {
+                    let t = i as f32 / 48.0;
+                    [df * (0.86 - 0.7 * t), df * (0.3 + 0.42 * t + 0.12 * (t * std::f32::consts::PI * 1.5).sin()), 0.6]
+                })
+                .collect();
+            let k = df * 0.42 / pr.nib_w.max(18.0);
+            let st = Stroke {
+                tool: Tool::Qalam,
+                color: pr.ink,
+                size: pr.nib_w * k,
+                opacity: pr.opacity as f32 / 100.0,
+                pts,
+                pen: false,
+                angle: pr.angle,
+                nib_h: pr.nib_h * k,
+                fx: pr.fx,
+                relief: pr.relief,
+                shape: Shape { splatter: pr.shape.splatter * 0.6, ..pr.shape },
+            };
+            stroke::render(&mut pm.as_mut(), &st, Transform::identity(), 1.0, Some(&mask), &mut self.grain, (0.0, 0.0));
+            imgs.push(pm);
+        }
+        self.preset_previews = Some((s * radius, paper, imgs));
+    }
+
+    /// Sets one of the 3D settings (5 bump, 6 light, 7 shadow) from a percentage.
+    fn set_relief_pct(&mut self, k: u8, v: f32) {
+        let f = v / 100.0;
+        match k {
+            5 => self.qalam_relief.bump = f,
+            6 => self.qalam_relief.light = f,
+            _ => self.qalam_relief.shadow = f,
         }
         self.dirty = true;
     }
@@ -705,6 +1060,8 @@ impl App {
 
     fn left_knob_mode(&self, which: LeftKnob) -> KnobMode {
         match which {
+            LeftKnob::NibW => KnobMode::NibWidth,
+            LeftKnob::NibH => KnobMode::NibHeight,
             LeftKnob::Angle => KnobMode::Angle,
             LeftKnob::Opacity => KnobMode::Opacity,
             LeftKnob::Size => KnobMode::Size,
@@ -718,6 +1075,16 @@ impl App {
         match self.left_knob_mode(which) {
             KnobMode::Zoom => self.zoom,
             KnobMode::Angle => self.qalam_angle,
+            KnobMode::NibWidth => self.sets[Tool::Qalam.index()].size,
+            KnobMode::NibHeight => self.qalam_nib_h,
+            KnobMode::Effect => self.value_of(4),
+            KnobMode::Preset => self.value_of(8),
+            KnobMode::Rotate => self.value_of(9),
+            KnobMode::EndTaper => self.value_of(10),
+            KnobMode::Rows => self.rows,
+            KnobMode::Bump => self.value_of(5),
+            KnobMode::Light => self.value_of(6),
+            KnobMode::Shadow => self.value_of(7),
             KnobMode::Size => self.sets[self.tool_idx].size,
             KnobMode::Opacity => self.sets[self.tool_idx].opacity as f32,
             KnobMode::PicOpacity => self.value_of(2),
@@ -734,6 +1101,16 @@ impl App {
         match self.left_knob_mode(which) {
             KnobMode::Zoom => Self::zoom_angle(self.zoom),
             KnobMode::Angle => Self::angle_angle(self.qalam_angle),
+            KnobMode::NibWidth => Self::size_angle(self.sets[Tool::Qalam.index()].size),
+            KnobMode::NibHeight => Self::nib_h_angle(self.qalam_nib_h),
+            KnobMode::Effect => 225.0 + FX_STEP * self.value_of(4),
+            KnobMode::Preset => 225.0 + PRESET_STEP * self.value_of(8),
+            KnobMode::Rotate => 225.0 + 270.0 * (self.value_of(9) / 100.0).clamp(0.0, 1.0),
+            KnobMode::EndTaper => 225.0 + 270.0 * (self.value_of(10) / 10.0).clamp(0.0, 1.0),
+            KnobMode::Rows => 225.0 + 270.0 * (self.rows / ROWS_MAX).clamp(0.0, 1.0),
+            KnobMode::Bump => 225.0 + 270.0 * (self.value_of(5) / 150.0).clamp(0.0, 1.0),
+            KnobMode::Light => 225.0 + 270.0 * (self.value_of(6) / 100.0).clamp(0.0, 1.0),
+            KnobMode::Shadow => 225.0 + 270.0 * (self.value_of(7) / 100.0).clamp(0.0, 1.0),
             KnobMode::Size => Self::size_angle(self.sets[self.tool_idx].size),
             KnobMode::Opacity => Self::pct_angle(self.sets[self.tool_idx].opacity as f32),
             KnobMode::PicOpacity => Self::pct_angle(self.value_of(2)),
@@ -743,6 +1120,11 @@ impl App {
 
     fn angle_angle(v: f32) -> f32 {
         225.0 + 270.0 * (v / 180.0).clamp(0.0, 1.0)
+    }
+
+    /// Nib height scale: 0.2 … 12 px over 270°, evenly per doubling.
+    fn nib_h_angle(v: f32) -> f32 {
+        225.0 + 270.0 * ((v / 0.2).ln() / 60f32.ln()).clamp(0.0, 1.0)
     }
 
     fn size_angle(v: f32) -> f32 {
@@ -763,6 +1145,63 @@ impl App {
             KnobMode::Angle => {
                 let v = (val + d * 180.0 / 270.0).clamp(0.0, 180.0);
                 self.qalam_angle = v.round();
+                self.dirty = true;
+                v
+            }
+            KnobMode::Effect => {
+                let n = InkFx::ALL.len() as f32;
+                let v = (val + d / FX_STEP).clamp(-0.4, n - 0.6);
+                self.qalam_fx = InkFx::ALL[(v.round().max(0.0) as usize).min(InkFx::ALL.len() - 1)];
+                self.dirty = true;
+                v
+            }
+            KnobMode::Preset => {
+                let n = PRESETS.len() as f32;
+                let v = (val + d / PRESET_STEP).clamp(-0.4, n - 0.6);
+                let i = (v.round().max(0.0) as usize).min(PRESETS.len() - 1);
+                if Some(i) != self.current_preset() {
+                    self.apply_preset(i);
+                }
+                v
+            }
+            KnobMode::Rows => {
+                let v = (val + d * ROWS_MAX / 270.0).clamp(0.0, ROWS_MAX);
+                self.rows = v.round();
+                self.dirty = true;
+                v
+            }
+            KnobMode::EndTaper => {
+                let v = (val + d * 10.0 / 270.0).clamp(0.0, 10.0);
+                self.qalam_shape.taper_out = (v * 2.0).round() / 2.0;
+                self.dirty = true;
+                v
+            }
+            KnobMode::Rotate => {
+                let v = (val + d * 100.0 / 270.0).clamp(0.0, 100.0);
+                self.qalam_shape.twist = v.round() / 100.0;
+                self.dirty = true;
+                v
+            }
+            KnobMode::Bump | KnobMode::Light | KnobMode::Shadow => {
+                let (k, max) = match self.left_knob_mode(which) {
+                    KnobMode::Bump => (5u8, 150.0),
+                    KnobMode::Light => (6, 100.0),
+                    _ => (7, 100.0),
+                };
+                let v = (val + d * max / 270.0).clamp(0.0, max);
+                self.set_relief_pct(k, v.round());
+                v
+            }
+            KnobMode::NibWidth => {
+                let v = (val * 96f32.powf(d / 270.0)).clamp(0.5, 48.0);
+                let i = Tool::Qalam.index();
+                self.sets[i].size = if v < 10.0 { (v * 2.0).round() / 2.0 } else { v.round() };
+                self.dirty = true;
+                v
+            }
+            KnobMode::NibHeight => {
+                let v = (val * 60f32.powf(d / 270.0)).clamp(0.2, 12.0);
+                self.qalam_nib_h = (v * 10.0).round() / 10.0;
                 self.dirty = true;
                 v
             }
@@ -903,8 +1342,17 @@ impl App {
     }
 
     fn value_of(&self, k: u8) -> f32 {
-        if k == 3 {
-            return 0.0;
+        match k {
+            3 => return 0.0,
+            4 => return InkFx::ALL.iter().position(|f| *f == self.qalam_fx).unwrap_or(0) as f32,
+            8 => return self.current_preset().unwrap_or(self.last_preset) as f32,
+            9 => return (self.qalam_shape.twist * 100.0).round(),
+            10 => return self.qalam_shape.taper_out,
+            11 => return self.rows,
+            5 => return (self.qalam_relief.bump * 100.0).round(),
+            6 => return (self.qalam_relief.light * 100.0).round(),
+            7 => return (self.qalam_relief.shadow * 100.0).round(),
+            _ => {}
         }
         if k == 2 {
             return self.placing.and_then(|id| self.doc.picture(id)).map_or(100.0, |p| (p.opacity * 100.0).round());
@@ -919,6 +1367,48 @@ impl App {
 
     /// One step with the − / + buttons, a click on the value or the scroll wheel.
     pub fn adjust(&mut self, k: u8, d: i32) {
+        if k == 11 {
+            // off → a comfortable 40 px; then in steps of 5 px
+            self.rows = if self.rows <= 0.0 && d > 0 { 40.0 } else { ((self.rows / 5.0).round() * 5.0 + 5.0 * d as f32).clamp(0.0, ROWS_MAX) };
+            self.dirty = true;
+            self.save_settings();
+            return;
+        }
+        if k == 10 {
+            self.qalam_shape.taper_out = (self.qalam_shape.taper_out + 0.5 * d as f32).clamp(0.0, 10.0);
+            self.dirty = true;
+            self.save_settings();
+            return;
+        }
+        if k == 9 {
+            let v = self.value_of(9) as i32;
+            let next = if d > 0 { (v / 10 + 1) * 10 } else { (v - 1).max(0) / 10 * 10 };
+            self.qalam_shape.twist = next.clamp(0, 100) as f32 / 100.0;
+            self.dirty = true;
+            self.save_settings();
+            return;
+        }
+        if k == 8 {
+            let n = PRESETS.len() as i32;
+            self.apply_preset((self.value_of(8) as i32 + d).clamp(0, n - 1) as usize);
+            return;
+        }
+        if k == 4 {
+            let n = InkFx::ALL.len() as i32;
+            let i = (self.value_of(4) as i32 + d).clamp(0, n - 1) as usize;
+            self.qalam_fx = InkFx::ALL[i];
+            self.dirty = true;
+            self.save_settings();
+            return;
+        }
+        if (5..=7).contains(&k) {
+            let max = if k == 5 { 150 } else { 100 };
+            let v = self.value_of(k) as i32;
+            let next = if d > 0 { (v / 10 + 1) * 10 } else { (v - 1).max(0) / 10 * 10 };
+            self.set_relief_pct(k, next.clamp(0, max) as f32);
+            self.save_settings();
+            return;
+        }
         if k == 3 {
             let n = self.chips.len();
             if n > 0 {
@@ -955,6 +1445,39 @@ impl App {
     /// Sliding on a value: about 1 px of size per 8 points, 1 % of opacity per 3 points.
     fn scrub(&mut self, k: u8, v0: f32, dx: f32) {
         if k == 3 {
+            return;
+        }
+        if k == 11 {
+            self.rows = (v0 + dx / 2.0).round().clamp(0.0, ROWS_MAX);
+            self.dirty = true;
+            return;
+        }
+        if k == 10 {
+            self.qalam_shape.taper_out = ((v0 + dx / 18.0) * 2.0).round().clamp(0.0, 20.0) / 2.0;
+            self.dirty = true;
+            return;
+        }
+        if k == 9 {
+            self.qalam_shape.twist = (v0 + dx / 3.0).round().clamp(0.0, 100.0) / 100.0;
+            self.dirty = true;
+            return;
+        }
+        if k == 8 {
+            let i = (v0 + dx / 28.0).round().clamp(0.0, PRESETS.len() as f32 - 1.0) as usize;
+            if Some(i) != self.current_preset() {
+                self.apply_preset(i);
+            }
+            return;
+        }
+        if k == 4 {
+            let n = InkFx::ALL.len() as f32;
+            self.qalam_fx = InkFx::ALL[(v0 + dx / 28.0).round().clamp(0.0, n - 1.0) as usize];
+            self.dirty = true;
+            return;
+        }
+        if (5..=7).contains(&k) {
+            let max = if k == 5 { 150.0 } else { 100.0 };
+            self.set_relief_pct(k, (v0 + dx / 3.0).round().clamp(0.0, max));
             return;
         }
         if k == 2 {
@@ -1031,6 +1554,14 @@ impl App {
                     self.set_ink(c, &n);
                 }
             }
+            Hit::PresetChip(i) => self.apply_preset(i),
+            Hit::FxChip(i) => {
+                if let Some(f) = InkFx::ALL.get(i) {
+                    self.qalam_fx = *f;
+                    self.status = format!("Ink: {}.", f.name());
+                    self.save_settings();
+                }
+            }
             Hit::Field => {}
             Hit::Fmt(i) => {
                 self.fmt = i.min(2);
@@ -1072,8 +1603,8 @@ impl App {
                 }
             }
             Hit::SmoothQalam => {
-                if self.doc.smooth_last_stroke(|st| stroke::smooth_points(&mut st.pts, 2.5, 3)) {
-                    self.status = "Smoothed Qalam stroke.".into();
+                if self.doc.smooth_last_stroke(|st| st.pts = stroke::fit_curves(&st.pts, stroke::qalam_fit_tol(st.size), stroke::qalam_steady_reach(st.size))) {
+                    self.status = "Smoothed the Arabic pen stroke.".into();
                     self.after_change();
                 }
             }
@@ -1144,10 +1675,9 @@ impl App {
         }
     }
 
-    fn commit(&mut self, mut st: Stroke) {
-        if st.tool == Tool::Qalam {
-            stroke::smooth_points(&mut st.pts, 0.9, 1);
-        }
+    fn commit(&mut self, st: Stroke) {
+        // (the Qalam's light smoothing is part of how it is drawn, live and after,
+        // so the stroke is kept exactly as recorded and nothing moves on lifting)
         let fast = self.cache_valid();
         if fast && st.tool != Tool::Eraser {
             let tf = self.tf();
@@ -1313,7 +1843,10 @@ impl App {
         }
         if let Some(h) = self.hit_at(x, y) {
             if let Hit::Value(k) = h {
-                self.drag = Drag::Scrub { k, x0: x, v0: self.value_of(k), moved: false };
+                self.drag = Drag::Scrub { k, x0: x, y0: y, v0: self.value_of(k), moved: false };
+            } else if h == Hit::SmoothQalam {
+                self.smooth_orig = self.doc.strokes.last().map(|st| st.pts.clone());
+                self.drag = Drag::SmoothSlide { x0: x, moved: false };
             } else {
                 self.click(h);
             }
@@ -1458,7 +1991,7 @@ impl App {
                 let p = self.to_sheet(x, y);
                 let p0 = self.pen_pressure.map(|pr| pr.clamp(0.05, 1.0)).unwrap_or(0.6);
                 let pen = self.pen_pressure.is_some();
-                self.live = Some(Stroke { tool: dt, color: self.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts: vec![[p.0, p.1, p0]], pen, angle: self.qalam_angle });
+                self.live = Some(Stroke { tool: dt, color: self.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts: vec![[p.0, p.1, p0]], pen, angle: self.qalam_angle, nib_h: self.qalam_nib_h, fx: self.qalam_fx, relief: self.qalam_relief, shape: self.qalam_shape });
                 self.drag = Drag::Draw;
                 if dt == Tool::Eraser {
                     self.erase_tail();
@@ -1527,10 +2060,36 @@ impl App {
                 self.pic_live = Some((id, (nx, ny, nw, nh)));
                 self.dirty = true;
             }
-            Drag::Scrub { k, x0, v0, moved } => {
+            Drag::SmoothSlide { x0, moved } => {
                 let dx = x - x0;
                 if moved || dx.abs() >= 3.0 {
-                    self.drag = Drag::Scrub { k, x0, v0, moved: true };
+                    if !moved {
+                        // one undo step for the whole slide
+                        self.doc.smooth_last_stroke(|_| {});
+                    }
+                    self.drag = Drag::SmoothSlide { x0, moved: true };
+                    // the press starts at the usual strength; right is smoother, left gentler
+                    let st = (SMOOTH_START + dx / 260.0).clamp(0.0, 1.0);
+                    if let Some(orig) = self.smooth_orig.clone() {
+                        self.doc.edit_last_stroke(|stroke| {
+                            stroke.pts = if st < 0.01 {
+                                orig.clone()
+                            } else {
+                                stroke::fit_curves(&orig, smooth_tol(stroke.size, st), stroke::qalam_steady_reach(stroke.size))
+                            };
+                        });
+                        self.after_change();
+                    }
+                    self.smooth_strength = Some(st);
+                    self.status = format!("Smoothness {} % · slide right for smoother, left for less", (st * 100.0).round() as i32);
+                    self.dirty = true;
+                }
+            }
+            Drag::Scrub { k, x0, y0, v0, moved } => {
+                // like a knob: right or up is more, left or down is less
+                let dx = (x - x0) - (y - y0);
+                if moved || dx.abs() >= 3.0 {
+                    self.drag = Drag::Scrub { k, x0, y0, v0, moved: true };
                     self.scrub(k, v0, dx);
                 }
             }
@@ -1574,6 +2133,25 @@ impl App {
                 } else {
                     st.pts.push(p);
                 }
+            }
+            Tool::Qalam => {
+                // a pull-string stabiliser, as calligraphy apps do: the nib follows the
+                // pointer on the end of a short string (QALAM_STRING screen points), so
+                // the hand's tremble never reaches the ink and turns stay crisp
+                let last = *st.pts.last().unwrap_or(&[sx, sy, 0.6]);
+                let (dx, dy) = (sx - last[0], sy - last[1]);
+                let d = (dx * dx + dy * dy).sqrt();
+                let l = QALAM_STRING / zoom.max(1e-3);
+                if (d - l) * zoom < 0.5 {
+                    self.dirty = true; // the + still moves on the end of the string
+                    return;
+                }
+                let k = (d - l) / d;
+                let p = match self.pen_pressure {
+                    Some(pr) => last[2] * 0.45 + pr.clamp(0.05, 1.0) * 0.55,
+                    None => 0.6,
+                };
+                st.pts.push([last[0] + dx * k, last[1] + dy * k, p]);
             }
             _ => {
                 let last = *st.pts.last().unwrap_or(&[sx, sy, 0.6]);
@@ -1678,6 +2256,16 @@ impl App {
                     }
                 }
             }
+            Drag::SmoothSlide { moved, .. } => {
+                if !moved {
+                    // a plain press: one smoothing step, as before
+                    self.click(Hit::SmoothQalam);
+                } else {
+                    self.status = format!("Smoothed the Arabic pen stroke ({} %).", (self.smooth_strength.unwrap_or(SMOOTH_START) * 100.0).round() as i32);
+                }
+                self.smooth_orig = None;
+                self.smooth_strength = None;
+            }
             Drag::Scrub { k, moved, .. } => {
                 if !moved {
                     // a press on a setting hands it to the left knob (press again: zoom)
@@ -1699,31 +2287,33 @@ impl App {
 
     pub fn wheel(&mut self, dx: f32, dy: f32, pixels: bool) {
         let (x, y) = self.ptr;
-        for which in LeftKnob::ALL {
-            if let Some(((zx, zy), zr, _)) = self.left_knob_geom(which) {
-                if dist(x, y, zx, zy) <= zr + 26.0 {
-                    self.wheel_acc += if pixels { dy } else { dy * 36.0 };
-                    if self.wheel_acc.abs() >= 24.0 {
-                        let up = self.wheel_acc < 0.0;
-                        self.wheel_acc = 0.0;
-                        let d = if up { 1 } else { -1 };
-                        match which {
-                            LeftKnob::Angle => {
-                                self.qalam_angle = (self.qalam_angle + (d as f32) * 5.0).clamp(0.0, 180.0);
-                                self.dirty = true;
-                            }
-                            LeftKnob::Opacity => self.adjust(1, d),
-                            LeftKnob::Size => self.adjust(0, d),
-                            LeftKnob::Colour => self.adjust(3, d),
-                            LeftKnob::Zoom => match self.armed_k() {
-                                None => self.zoom_centre(if up { 1.12 } else { 1.0 / 1.12 }),
-                                Some(k) => self.adjust(k, d),
-                            },
-                        }
+        if let Some(which) = self.left_knob_near(x, y, 26.0) {
+            self.wheel_acc += if pixels { dy } else { dy * 36.0 };
+            if self.wheel_acc.abs() >= 24.0 {
+                let up = self.wheel_acc < 0.0;
+                self.wheel_acc = 0.0;
+                let d = if up { 1 } else { -1 };
+                match which {
+                    LeftKnob::Angle => {
+                        self.qalam_angle = (self.qalam_angle + (d as f32) * 5.0).clamp(0.0, 180.0);
+                        self.dirty = true;
+                        self.save_settings();
                     }
-                    return;
+                    LeftKnob::NibW | LeftKnob::NibH => {
+                        let v = self.left_knob_value(which);
+                        self.left_knob_turn(which, d as f32 * 7.5, v);
+                        self.save_settings();
+                    }
+                    LeftKnob::Opacity => self.adjust(1, d),
+                    LeftKnob::Size => self.adjust(0, d),
+                    LeftKnob::Colour => self.adjust(3, d),
+                    LeftKnob::Zoom => match self.armed_k() {
+                        None => self.zoom_centre(if up { 1.12 } else { 1.0 / 1.12 }),
+                        Some(k) => self.adjust(k, d),
+                    },
                 }
             }
+            return;
         }
         let (cx, cy) = self.knob_c();
         if dist(x, y, cx, cy) <= RS + SR + 6.0 {
@@ -1738,7 +2328,8 @@ impl App {
         if let Some(Hit::Value(k)) = self.hit_at(x, y) {
             self.wheel_acc += if pixels { dy } else { dy * 36.0 };
             if self.wheel_acc.abs() >= 24.0 {
-                let d = if self.wheel_acc > 0.0 { 1 } else { -1 };
+                // the same way round as the big knobs
+                let d = if self.wheel_acc < 0.0 { 1 } else { -1 };
                 self.wheel_acc = 0.0;
                 self.adjust(k, d);
             }
@@ -1991,6 +2582,24 @@ impl App {
             }
             Key::Char('[') if !colour => self.adjust(0, -1),
             Key::Char(']') if !colour => self.adjust(0, 1),
+            // for trying the Arabic pen's inks and 3D until their controls are in
+            // (E: next ink, Shift+E: previous; D: 3D on/off)
+            Key::Char(c) if !colour && self.tool() == Tool::Qalam && c.eq_ignore_ascii_case(&'e') => {
+                let n = InkFx::ALL.len();
+                let i = InkFx::ALL.iter().position(|f| *f == self.qalam_fx).unwrap_or(0);
+                let next = if self.shift || c == 'E' { (i + n - 1) % n } else { (i + 1) % n };
+                self.qalam_fx = InkFx::ALL[next];
+                self.status = format!("Ink: {} ({} of {}). E for the next, D for 3D.", self.qalam_fx.name(), next + 1, n);
+            }
+            Key::Char(c) if !colour && self.tool() == Tool::Qalam && c.eq_ignore_ascii_case(&'d') => {
+                if self.qalam_relief.is_on() {
+                    self.qalam_relief = Relief { light_from: self.qalam_relief.light_from, ..Relief::default() };
+                    self.status = "3D off. D to turn it on.".into();
+                } else {
+                    self.qalam_relief = Relief { bump: 0.8, light: 0.9, shadow: 0.55, light_from: 135.0 };
+                    self.status = "3D on: bump, light from the top left, shadow. D to turn it off.".into();
+                }
+            }
             _ => {}
         }
         self.dirty = true;
@@ -2010,12 +2619,23 @@ impl App {
         self.dirty = true;
     }
 
+    /// The centre of the button for `h`, as last drawn (for test scripts).
+    pub fn hit_centre(&self, h: Hit) -> Option<(f32, f32)> {
+        self.hits.iter().find(|r| r.4 == h).map(|r| (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0))
+    }
+
+    /// Where the pointer is (window points).
+    pub fn ptr_pos(&self) -> (f32, f32) {
+        self.ptr
+    }
+
     pub fn cursor(&self) -> Cursor {
         match self.drag {
             Drag::Knob { .. } | Drag::Zoom { .. } | Drag::Pan => return Cursor::Grabbing,
             Drag::Move { .. } | Drag::PicMove { .. } => return Cursor::Move,
+            Drag::Draw if self.live.as_ref().is_some_and(|l| l.tool == Tool::Qalam) => return Cursor::Hidden,
             Drag::Draw | Drag::Lasso => return Cursor::Crosshair,
-            Drag::Scrub { .. } => return Cursor::Scrub,
+            Drag::Scrub { .. } | Drag::SmoothSlide { .. } => return Cursor::Scrub,
             Drag::PicResize { corner, .. } => return if corner % 2 == 0 { Cursor::ResizeNwse } else { Cursor::ResizeNesw },
             Drag::None => {}
         }
@@ -2023,7 +2643,7 @@ impl App {
         if let Some(h) = self.hover {
             return match h {
                 Hit::Field => Cursor::Text,
-                Hit::Value(_) => Cursor::Scrub,
+                Hit::Value(_) | Hit::SmoothQalam => Cursor::Scrub,
                 _ => Cursor::Pointer,
             };
         }
@@ -2054,6 +2674,7 @@ impl App {
             return match t {
                 Tool::Hand => Cursor::Grab,
                 Tool::Lasso if !self.sel.is_empty() && self.in_sel_box(x, y) => Cursor::Move,
+                Tool::Qalam => Cursor::Hidden,
                 _ => Cursor::Crosshair,
             };
         }
@@ -2168,6 +2789,21 @@ impl App {
             fill_ring(pm, s, (x0 - grow / 2.0, y0 - grow / 2.0 + grow * 0.35, w0 + grow, h0 + grow, grow), (x0, y0, w0, h0), color(0, p.shadow * a));
         }
         fill_rect(pm, s, x0, y0, w0, h0, color(self.doc.paper.rgb(), 1.0));
+        // light grey rows ruled across the paper, a writing guide (not exported)
+        if self.rows > 0.0 {
+            let paper = self.doc.paper.rgb();
+            let lum = (((paper >> 16) & 255) as f32 * 0.3 + ((paper >> 8) & 255) as f32 * 0.59 + (paper & 255) as f32 * 0.11) / 255.0;
+            let line_c = if lum > 0.5 { color(0x000000, 0.13) } else { color(0xffffff, 0.2) };
+            let lw = (0.6 * self.zoom).max(1.0 / s);
+            let step = self.rows * self.zoom;
+            let mut yy = y0 + step;
+            while yy < y0 + h0 - 0.5 {
+                // on whole device pixels, so the lines stay crisp
+                let py = ((yy - lw / 2.0) * s).round() / s;
+                fill_rect(pm, s, x0, py, w0, lw, line_c);
+                yy += step;
+            }
+        }
         // the sheet's area on the device: pictures and ink only exist inside it
         let sheet_px = ((x0 * s).floor() as i32, (y0 * s).floor() as i32, ((x0 + w0) * s).ceil() as i32, ((y0 + h0) * s).ceil() as i32);
         self.ensure_pics(dw, dh);
@@ -2245,7 +2881,7 @@ impl App {
     /// Segmented control on an inset track; the chosen part is filled.
     fn seg(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, y: f32, items: &[(&str, Hit, bool)]) -> f32 {
         let s = self.scale;
-        let h = 32.0;
+        let h = CTL_H;
         let w = self.seg_width(items);
         fill_rrect(pm, s, x, y, w, h, 10.0, color(p.inset, 1.0));
         let mut bx = x + 3.0;
@@ -2264,28 +2900,72 @@ impl App {
     /// "Clear sheet": icon and words, so it is easy to find.
     fn clear_btn(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, y: f32, w: f32, enabled: bool) {
         let s = self.scale;
+        let h = CTL_H;
         let hov = self.hover == Some(Hit::NewSheet) && enabled;
-        fill_rrect(pm, s, x, y, w, 32.0, 10.0, color(p.panel, 1.0));
-        stroke_rrect(pm, s, x + 0.6, y + 0.6, w - 1.2, 30.8, 9.5, color(if hov { p.sel } else { p.border }, 1.0), 1.2);
+        fill_rrect(pm, s, x, y, w, h, 11.0, color(p.panel, 1.0));
+        stroke_rrect(pm, s, x + 0.6, y + 0.6, w - 1.2, h - 1.2, 10.5, color(if hov { p.sel } else { p.border }, 1.0), 1.2);
         let a = if enabled { 1.0 } else { 0.35 };
-        icons::draw(pm, "newsheet", x + 17.0, y + 16.0, 18.0, p.text, a, s);
-        self.fonts.draw(pm, "Clear sheet", x + 32.0, y + 20.4, 12.5, Weight::Regular, p.text, a, 0.0, s);
+        icons::draw(pm, "newsheet", x + 18.0, y + h / 2.0, 18.0, p.text, a, s);
+        self.fonts.draw(pm, "Clear sheet", x + 33.0, y + h / 2.0 + 4.4, 12.5, Weight::Regular, p.text, a, 0.0, s);
         if enabled {
-            self.hits.push((x, y, w, 32.0, Hit::NewSheet));
+            self.hits.push((x, y, w, h, Hit::NewSheet));
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn ibtn(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, y: f32, icon: &str, hit: Hit, pressed: bool, enabled: bool) {
         let s = self.scale;
+        let h = CTL_H;
         let hov = self.hover == Some(hit) && enabled;
-        fill_rrect(pm, s, x, y, 32.0, 32.0, 10.0, color(if pressed { p.sel } else { p.panel }, 1.0));
+        fill_rrect(pm, s, x, y, h, h, 11.0, color(if pressed { p.sel } else { p.panel }, 1.0));
         let edge = if pressed || hov { p.sel } else { p.border };
-        stroke_rrect(pm, s, x + 0.6, y + 0.6, 30.8, 30.8, 9.5, color(edge, 1.0), 1.2);
-        icons::draw(pm, icon, x + 16.0, y + 16.0, 18.0, if pressed { p.sel_fg } else { p.text }, if enabled { 1.0 } else { 0.35 }, s);
+        stroke_rrect(pm, s, x + 0.6, y + 0.6, h - 1.2, h - 1.2, 10.5, color(edge, 1.0), 1.2);
+        icons::draw(pm, icon, x + h / 2.0, y + h / 2.0, 18.0, if pressed { p.sel_fg } else { p.text }, if enabled { 1.0 } else { 0.35 }, s);
         if enabled {
-            self.hits.push((x, y, 32.0, 32.0, hit));
+            self.hits.push((x, y, h, h, hit));
         }
+    }
+
+    /// Undo and redo as one pill with a hairline between them.
+    fn undo_pair(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, y: f32) -> f32 {
+        let s = self.scale;
+        let h = CTL_H;
+        let w = h * 2.0 + 2.0;
+        fill_rrect(pm, s, x, y, w, h, 11.0, color(p.panel, 1.0));
+        let hov = matches!(self.hover, Some(Hit::Undo) | Some(Hit::Redo));
+        stroke_rrect(pm, s, x + 0.6, y + 0.6, w - 1.2, h - 1.2, 10.5, color(if hov { p.sel } else { p.border }, 1.0), 1.2);
+        fill_rect(pm, s, x + h + 0.5, y + 8.0, 1.0, h - 16.0, color(p.border, 1.0));
+        for (i, (icon, hit, on)) in [("undo", Hit::Undo, !self.doc.undo.is_empty()), ("redo", Hit::Redo, !self.doc.redo.is_empty())].into_iter().enumerate() {
+            let bx = x + i as f32 * (h + 2.0);
+            let hv = self.hover == Some(hit) && on;
+            if hv {
+                fill_rrect(pm, s, bx + 3.0, y + 3.0, h - 6.0, h - 6.0, 8.0, color(p.inset, 1.0));
+            }
+            icons::draw(pm, icon, bx + h / 2.0, y + h / 2.0, 18.0, p.text, if on { 1.0 } else { 0.35 }, s);
+            if on {
+                self.hits.push((bx, y, h, h, hit));
+            }
+        }
+        w
+    }
+
+    /// The window's one grey card button, with an icon (here: Export).
+    fn card_icon_btn(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, y: f32, icon: &str, t: &str, hit: Hit, pressed: bool) -> f32 {
+        let s = self.scale;
+        let h = CTL_H;
+        let w = 38.0 + self.fonts.measure(t, 12.5, Weight::Bold, 0.0) + 16.0;
+        if pressed {
+            fill_rrect(pm, s, x, y, w, h, 12.0, color(p.card_b, 1.0));
+        } else {
+            grad_rrect(pm, s, x, y, w, h, 12.0, color(p.card_a, 1.0), color(p.card_b, 1.0));
+        }
+        if self.hover == Some(hit) {
+            stroke_rrect(pm, s, x + 0.6, y + 0.6, w - 1.2, h - 1.2, 11.5, color(0xffffff, 0.5), 1.2);
+        }
+        icons::draw(pm, icon, x + 20.0, y + h / 2.0, 18.0, 0xffffff, 1.0, s);
+        self.fonts.draw(pm, t, x + 36.0, y + h / 2.0 + 4.4, 12.5, Weight::Bold, 0xffffff, 1.0, 0.0, s);
+        self.hits.push((x, y, w, h, hit));
+        w
     }
 
     fn draw_top(&mut self, pm: &mut PixmapMut, p: &Pal) {
@@ -2293,23 +2973,25 @@ impl App {
         let w = self.w;
         fill_rect(pm, s, 0.0, 0.0, w, TB, color(p.bar, 1.0));
         fill_rect(pm, s, 0.0, TB - 1.0, w, 1.0, color(p.border, 1.0));
-        let base = 31.0;
-        let mut x = 18.0;
-        x += self.fonts.draw(pm, "Nour Sketch", x, base, 14.5, Weight::Bold, p.text, 1.0, 0.0, s) + 8.0;
-        let pw = self.fonts.measure("V1.0", 10.0, Weight::Bold, 0.14) + 16.0;
-        fill_rrect(pm, s, x, 17.0, pw, 18.0, 8.0, color(p.inset, 1.0));
-        self.fonts.draw(pm, "V1.0", x + 8.0, 29.6, 10.0, Weight::Bold, p.muted, 1.0, 0.14, s);
-        x += pw + 26.0;
+        let cy = TB / 2.0;
+        let y = cy - CTL_H / 2.0;
+        let base = cy + 3.6;
+        let mut x = 20.0;
+        // the name in the headline face, its version in a small pill
+        x += self.fonts.draw(pm, "Nour Sketch", x, cy + 6.0, 18.0, Weight::Head, p.text, 1.0, 0.0, s) + 10.0;
+        let pw = self.fonts.measure("V1.0", 9.5, Weight::Bold, 0.14) + 14.0;
+        fill_rrect(pm, s, x, cy - 9.0, pw, 18.0, 9.0, color(p.inset, 1.0));
+        self.fonts.draw(pm, "V1.0", x + 7.0, cy + 3.4, 9.5, Weight::Bold, p.muted, 1.0, 0.14, s);
+        x += pw + 28.0;
 
         x += self.label(pm, p, x, base, "SHEET") + 10.0;
         let a4 = self.doc.size == SheetSize::A4;
-        x += self.seg(pm, p, x, 10.0, &[("A4", Hit::Size(SheetSize::A4), a4), ("A3", Hit::Size(SheetSize::A3), !a4)]) + 8.0;
+        x += self.seg(pm, p, x, y, &[("A4", Hit::Size(SheetSize::A4), a4), ("A3", Hit::Size(SheetSize::A3), !a4)]) + 8.0;
         let port = self.doc.portrait;
-        x += self.seg(pm, p, x, 10.0, &[("Landscape", Hit::Portrait(false), !port), ("Portrait", Hit::Portrait(true), port)]) + 22.0;
+        x += self.seg(pm, p, x, y, &[("Landscape", Hit::Portrait(false), !port), ("Portrait", Hit::Portrait(true), port)]) + 24.0;
         x += self.label(pm, p, x, base, "PAPER") + 10.0;
         for (i, pa) in Paper::ALL.iter().enumerate() {
             let cx = x + 10.0;
-            let cy = TB / 2.0;
             if self.doc.paper == *pa {
                 stroke_circle(pm, s, cx, cy, 12.5, color(p.sel, 1.0), 2.0);
             }
@@ -2322,24 +3004,23 @@ impl App {
             self.fonts.draw(pm, Paper::ALL[i].name(), x + 4.0, base, 12.0, Weight::Regular, p.muted, 1.0, 0.0, s);
         }
 
-        let mut rx = w - 16.0 - 32.0;
-        self.ibtn(pm, p, rx, 10.0, "share", Hit::Export, self.export_mode, true);
+        // right to left: Export (the window's one card button), Clear sheet,
+        // undo | redo, paste a picture, the look
+        let ew = 38.0 + self.fonts.measure("Export", 12.5, Weight::Bold, 0.0) + 16.0;
+        let mut rx = w - 18.0 - ew;
+        self.card_icon_btn(pm, p, rx, y, "share", "Export", Hit::Export, self.export_mode);
         let can_new = !self.doc.strokes.is_empty() || !self.doc.pictures.is_empty();
-        let cw = 36.0 + self.fonts.measure("Clear sheet", 12.5, Weight::Regular, 0.0) + 12.0;
-        rx -= cw + 8.0;
-        self.clear_btn(pm, p, rx, 10.0, cw, can_new);
-        rx -= 40.0;
-        let can_redo = !self.doc.redo.is_empty();
-        self.ibtn(pm, p, rx, 10.0, "redo", Hit::Redo, false, can_redo);
-        rx -= 36.0;
-        let can_undo = !self.doc.undo.is_empty();
-        self.ibtn(pm, p, rx, 10.0, "undo", Hit::Undo, false, can_undo);
-        rx -= 44.0;
-        self.ibtn(pm, p, rx, 10.0, "image", Hit::Paste, false, true);
+        let cw = 38.0 + self.fonts.measure("Clear sheet", 12.5, Weight::Regular, 0.0) + 14.0;
+        rx -= cw + 10.0;
+        self.clear_btn(pm, p, rx, y, cw, can_new);
+        rx -= CTL_H * 2.0 + 2.0 + 10.0;
+        self.undo_pair(pm, p, rx, y);
+        rx -= CTL_H + 10.0;
+        self.ibtn(pm, p, rx, y, "image", Hit::Paste, false, true);
         let items = [("Light", Hit::Look(Look::Light), self.look == Look::Light), ("Photoshop", Hit::Look(Look::Ps), self.look == Look::Ps)];
         let sw = self.seg_width(&items);
-        rx -= sw + 16.0;
-        self.seg(pm, p, rx, 10.0, &items);
+        rx -= sw + 18.0;
+        self.seg(pm, p, rx, y, &items);
 
         // a small name tag under the icon button the pointer is on
         let tip = match self.hover {
@@ -2360,33 +3041,140 @@ impl App {
         }
     }
 
-    /// A setting button in the bottom row: label and value, no − / +. Pressing it hands
-    /// the setting to the left knob (filled while it does); sliding on it still works.
+    /// Where a setting's dot points on its mini knob (225° … 495°), for the settings
+    /// that are a number.
+    fn setting_angle(&self, k: u8) -> Option<f32> {
+        let sweep = |v: f32, max: f32| 225.0 + 270.0 * (v / max).clamp(0.0, 1.0);
+        Some(match k {
+            0 => Self::size_angle(self.sets[self.tool_idx].size),
+            1 => Self::pct_angle(self.sets[self.tool_idx].opacity as f32),
+            2 => Self::pct_angle(self.value_of(2)),
+            5 => sweep(self.value_of(5), 150.0),
+            6 | 7 | 9 => sweep(self.value_of(k), 100.0),
+            10 => sweep(self.value_of(10), 10.0),
+            11 => sweep(self.rows, ROWS_MAX),
+            _ => return None,
+        })
+    }
+
+    /// A setting in the bottom row as a mini knob in the Satellite Puck's look: a small
+    /// black puck with its metal rim and glowing dot, a faint scale arc filled up to the
+    /// value, and the setting's name and value beside it. Pressing it hands the setting
+    /// to the big left knob (ringed while it does); dragging on it turns it directly
+    /// (right or up is more), right-click steps up, scrolling turns it.
+    /// `face`: what the puck shows instead of the dot (an ink jewel, a preview).
     #[allow(clippy::too_many_arguments)]
-    fn chip(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, cy: f32, label: &str, value: &str, k: u8, swatch: Option<u32>) -> f32 {
+    fn kctl(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, cy: f32, label: &str, value: &str, k: u8, face: Face) -> f32 {
         let s = self.scale;
         let armed = self.armed_k() == Some(k);
-        let lw = self.fonts.measure(label, 10.0, Weight::Bold, 0.14);
-        let vw = self.fonts.measure(value, 12.5, Weight::Regular, 0.0);
-        let sw = if swatch.is_some() { 26.0 } else { 0.0 };
-        let w = 14.0 + sw + lw + 9.0 + vw + 14.0;
         let hov = self.hover == Some(Hit::Value(k)) || matches!(self.drag, Drag::Scrub { k: kk, .. } if kk == k);
-        fill_rrect(pm, s, x, cy - 16.0, w, 32.0, 12.0, color(if armed { p.sel } else { p.panel }, 1.0));
-        stroke_rrect(pm, s, x + 0.6, cy - 15.4, w - 1.2, 30.8, 11.5, color(if armed || hov { p.sel } else { p.border }, 1.0), 1.2);
-        let mut tx = x + 14.0;
-        if let Some(c) = swatch {
-            fill_circle(pm, s, tx + 9.0, cy, 9.0, color(c, 1.0));
-            stroke_circle(pm, s, tx + 9.0, cy, 9.0, color(if armed { 0xffffff } else { 0 }, if armed { 0.9 } else { 0.18 }), 1.2);
-            tx += sw;
+        let tight = self.strip_tight;
+        let label = if tight >= 2 { short_label(label) } else { label };
+        let r = match tight {
+            0 => 16.0,
+            1 => 15.0,
+            _ => 14.0,
+        };
+        let (cx, kcy) = (x + r + 5.0, cy);
+        let pt = |deg: f32, rr: f32| {
+            let a = deg.to_radians();
+            (cx + rr * a.sin(), kcy - rr * a.cos())
+        };
+        let arc = |pm: &mut PixmapMut, from: f32, to: f32, rr: f32, w: f32, c: tiny_skia::Color| {
+            let n = (((to - from) / 4.0).ceil() as usize).max(1);
+            let mut pb = PathBuilder::new();
+            for i in 0..=n {
+                let (ax, ay) = pt(from + (to - from) * i as f32 / n as f32, rr);
+                if i == 0 {
+                    pb.move_to(ax, ay);
+                } else {
+                    pb.line_to(ax, ay);
+                }
+            }
+            if let Some(path) = pb.finish() {
+                let st = SkStroke { width: w, line_cap: LineCap::Round, ..Default::default() };
+                pm.stroke_path(&path, &solid(c), &st, Transform::from_scale(s, s), None);
+            }
+        };
+        // the scale: a faint 270° arc, filled in the accent up to the value
+        let ring = r + 4.0;
+        arc(pm, 225.0, 495.0, ring, 1.6, color(p.muted, if hov { 0.5 } else { 0.3 }));
+        let ang = self.setting_angle(k);
+        if let Some(a) = ang {
+            if a > 225.5 {
+                arc(pm, 225.0, a, ring, 2.2, color(if armed { p.sel } else { p.text }, if armed { 1.0 } else { 0.55 }));
+            }
         }
-        self.fonts.draw(pm, label, tx, cy + 3.6, 10.0, Weight::Bold, if armed { p.sel_fg } else { p.muted }, 1.0, 0.14, s);
-        tx += lw + 9.0;
-        self.fonts.draw(pm, value, tx, cy + 4.4, 12.5, Weight::Regular, if armed { p.sel_fg } else { p.text }, 1.0, 0.0, s);
-        self.hits.push((x, cy - 16.0, w, 32.0, Hit::Value(k)));
+        // the puck
+        let stale = self.mini_puck.as_ref().is_none_or(|(_, sc, rr)| (*sc - s).abs() > 1e-3 || (*rr - r).abs() > 1e-3);
+        if stale {
+            self.mini_puck = Some((knob::image(r, s), s, r));
+        }
+        if let Some((img, _, _)) = &self.mini_puck {
+            let pad = knob::pad(r, s);
+            pm.draw_pixmap(((cx - r - pad) * s).round() as i32, ((kcy - r - pad) * s).round() as i32, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+        match face {
+            Face::Dot => {
+                if let Some(a) = ang {
+                    knob::dot(pm, s, cx, kcy, r, a, 0xdedede);
+                }
+            }
+            Face::Ink(c) => {
+                // a jewel of the ink in the puck
+                fill_circle(pm, s, cx, kcy, r * 0.56, color(c, 1.0));
+                stroke_circle(pm, s, cx, kcy, r * 0.56, color(0xffffff, 0.35), 1.0);
+                fill_circle(pm, s, cx - r * 0.18, kcy - r * 0.2, r * 0.14, color(0xffffff, 0.45));
+            }
+            Face::Fx(i) | Face::Preset(i) => {
+                // the puck's face is a live preview of the ink or the preset
+                let fr = r * 0.74;
+                let img = match face {
+                    Face::Fx(_) => {
+                        self.ensure_fx_previews(fr);
+                        self.fx_previews.as_ref().and_then(|(_, _, _, v)| v.get(i))
+                    }
+                    _ => {
+                        self.ensure_preset_previews(fr);
+                        self.preset_previews.as_ref().and_then(|(_, _, v)| v.get(i))
+                    }
+                };
+                if let Some(img) = img {
+                    let sc = fr / (img.width() as f32 / s / 2.0);
+                    let tf = Transform::from_row(sc, 0.0, 0.0, sc, (cx - fr) * s, (kcy - fr) * s);
+                    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+                    pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
+                }
+                stroke_circle(pm, s, cx, kcy, fr, color(0x000000, 0.5), 1.0);
+            }
+        }
+        if armed {
+            stroke_circle(pm, s, cx, kcy, r + 1.2, color(p.sel, 1.0), 2.0);
+        }
+        // name and value beside it
+        let tx = x + 2.0 * r + 14.0;
+        let mut value = value.to_string();
+        let max_w = if tight >= 2 { 70.0 } else { 92.0 };
+        while value.chars().count() > 3 && self.fonts.measure(&value, 12.5, Weight::Regular, 0.0) > max_w {
+            value.pop();
+            if !value.ends_with('…') {
+                value.pop();
+                value.push('…');
+            }
+        }
+        let lw = self.fonts.draw(pm, label, tx, cy - 3.0, 9.5, Weight::Bold, if armed { p.text } else { p.muted }, 1.0, 0.14, s);
+        let vw = self.fonts.draw(pm, &value, tx, cy + 12.5, 12.5, Weight::Regular, p.text, 1.0, 0.0, s);
+        let w = 2.0 * r + 14.0 + lw.max(vw) + if tight >= 1 { 8.0 } else { 14.0 };
+        self.hits.push((x, cy - r - 8.0, w, 2.0 * r + 16.0, Hit::Value(k)));
         w
     }
 
-    /// The colour search field (shown while the Colour setting is armed).
+    /// A thin upright line between groups of settings in the bottom row.
+    fn divider(&self, pm: &mut PixmapMut, p: &Pal, x: f32, cy: f32) -> f32 {
+        fill_rect(pm, self.scale, x, cy - 16.0, 1.0, 32.0, color(p.border, 1.0));
+        if self.strip_tight >= 1 { 11.0 } else { 17.0 }
+    }
+
     fn search_field(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, cy: f32, fw: f32) -> f32 {
         let s = self.scale;
         let base = cy + 4.2;
@@ -2407,12 +3195,17 @@ impl App {
     fn draw_papers(&mut self, pm: &mut PixmapMut, p: &Pal) {
         let s = self.scale;
         let n = self.doc.page_count();
-        let x0 = self.fit_area().0 + 16.0;
+        // beside the left knobs even when the sheet runs under them (very narrow window)
+        let col = self.zoom_geom().map(|g| g.2).unwrap_or(0.0);
+        let x0 = self.fit_area().0.max(if self.w - col >= 420.0 { col } else { 0.0 }) + 16.0;
         let y = TB + 12.0;
-        let h = 40.0;
+        let h = 48.0;
         let lw = self.fonts.measure("PAPER", 10.0, Weight::Bold, 0.14);
         let bw = 32.0 + self.fonts.measure("New paper", 12.5, Weight::Regular, 0.0) + 14.0;
-        let w = 14.0 + lw + 12.0 + n as f32 * 34.0 + 6.0 + bw + 6.0;
+        // the rows ruled on the paper (LINES) sit at the bar's end
+        let rt = rows_text(self.rows);
+        let lines_w = 2.0 * 15.0 + 14.0 + self.fonts.measure("LINES", 9.5, Weight::Bold, 0.14).max(self.fonts.measure(&rt, 12.5, Weight::Regular, 0.0)) + 8.0;
+        let w = 14.0 + lw + 12.0 + n as f32 * 34.0 + 6.0 + bw + 8.0 + lines_w + 4.0;
         fill_rrect(pm, s, x0 - 1.0, y + 2.0, w + 2.0, h + 1.0, 14.0, color(0, p.shadow * 0.6));
         fill_rrect(pm, s, x0, y, w, h, 14.0, color(p.panel, 1.0));
         stroke_rrect(pm, s, x0 + 0.5, y + 0.5, w - 1.0, h - 1.0, 14.0, color(p.border, 1.0), 1.0);
@@ -2440,16 +3233,21 @@ impl App {
         icons::draw(pm, "newsheet", x + 16.0, cy, 17.0, p.text, 1.0, s);
         self.fonts.draw(pm, "New paper", x + 30.0, cy + 4.3, 12.5, Weight::Regular, p.text, 1.0, 0.0, s);
         self.hits.push((x, cy - 15.0, bw, 30.0, Hit::NewPaper));
+        let tight = self.strip_tight;
+        self.strip_tight = 1;
+        self.kctl(pm, p, x + bw + 6.0, cy, "LINES", &rt, 11, Face::Dot);
+        self.strip_tight = tight;
     }
 
     fn quiet_btn(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, cy: f32, t: &str, hit: Hit) -> f32 {
         let s = self.scale;
-        let w = self.fonts.measure(t, 12.5, Weight::Regular, 0.0) + 26.0;
+        let w = self.fonts.measure(t, 12.5, Weight::Regular, 0.0) + 28.0;
+        let (h, y) = (CTL_H, cy - CTL_H / 2.0);
         let hov = self.hover == Some(hit);
-        fill_rrect(pm, s, x, cy - 16.0, w, 32.0, 12.0, color(p.panel, 1.0));
-        stroke_rrect(pm, s, x + 0.6, cy - 15.4, w - 1.2, 30.8, 11.5, color(if hov { p.sel } else { p.border }, 1.0), 1.2);
-        self.fonts.draw(pm, t, x + 13.0, cy + 4.4, 12.5, Weight::Regular, p.text, 1.0, 0.0, s);
-        self.hits.push((x, cy - 16.0, w, 32.0, hit));
+        fill_rrect(pm, s, x, y, w, h, 11.0, color(p.panel, 1.0));
+        stroke_rrect(pm, s, x + 0.6, y + 0.6, w - 1.2, h - 1.2, 10.5, color(if hov { p.sel } else { p.border }, 1.0), 1.2);
+        self.fonts.draw(pm, t, x + 14.0, cy + 4.4, 12.5, Weight::Regular, p.text, 1.0, 0.0, s);
+        self.hits.push((x, y, w, h, hit));
         w
     }
 
@@ -2488,11 +3286,12 @@ impl App {
 
     fn card_btn(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, cy: f32, t: &str, hit: Hit) -> f32 {
         let s = self.scale;
-        let w = 30.0 + self.fonts.measure(t, 12.5, Weight::Bold, 0.0) + 14.0;
-        grad_rrect(pm, s, x, cy - 16.0, w, 32.0, 12.0, color(p.card_a, 1.0), color(p.card_b, 1.0));
-        fill_circle(pm, s, x + 16.0, cy, 8.0, color(0xffffff, 1.0));
-        self.fonts.draw(pm, t, x + 30.0, cy + 4.4, 12.5, Weight::Bold, 0xffffff, 1.0, 0.0, s);
-        self.hits.push((x, cy - 16.0, w, 32.0, hit));
+        let w = 32.0 + self.fonts.measure(t, 12.5, Weight::Bold, 0.0) + 16.0;
+        let (h, y) = (CTL_H, cy - CTL_H / 2.0);
+        grad_rrect(pm, s, x, y, w, h, 12.0, color(p.card_a, 1.0), color(p.card_b, 1.0));
+        fill_circle(pm, s, x + 17.0, cy, 8.0, color(0xffffff, 1.0));
+        self.fonts.draw(pm, t, x + 32.0, cy + 4.4, 12.5, Weight::Bold, 0xffffff, 1.0, 0.0, s);
+        self.hits.push((x, y, w, h, hit));
         w
     }
 
@@ -2516,7 +3315,7 @@ impl App {
             x += 26.0;
             x += self.fonts.draw(pm, "Picture", x, base, 13.0, Weight::Bold, p.text, 1.0, 0.0, s) + 22.0;
             let op = self.doc.picture(id).map_or(100.0, |q| (q.opacity * 100.0).round());
-            x += self.chip(pm, p, x, cy, "OPACITY", &format!("{} %", op), 2, None) + 18.0;
+            x += self.kctl(pm, p, x, cy, "OPACITY", &format!("{} %", op), 2, Face::Dot) + 18.0;
             x += self.fonts.draw(pm, "Drag to move, corners to resize. Then draw on it.", x, base, 12.5, Weight::Regular, p.muted, 1.0, 0.0, s) + 18.0;
             x += self.quiet_btn(pm, p, x, cy, "Remove", Hit::PicRemove) + 8.0;
             self.card_btn(pm, p, x, cy, "Done", Hit::PicDone);
@@ -2528,9 +3327,9 @@ impl App {
             x += 26.0;
             x += self.fonts.draw(pm, "Export", x, base, 13.0, Weight::Bold, p.text, 1.0, 0.0, s) + 20.0;
             let f = self.fmt;
-            x += self.seg(pm, p, x, cy - 16.0, &[("JPG", Hit::Fmt(0), f == 0), ("PNG", Hit::Fmt(1), f == 1), ("TIFF", Hit::Fmt(2), f == 2)]) + 8.0;
+            x += self.seg(pm, p, x, cy - CTL_H / 2.0, &[("JPG", Hit::Fmt(0), f == 0), ("PNG", Hit::Fmt(1), f == 1), ("TIFF", Hit::Fmt(2), f == 2)]) + 8.0;
             let d = self.dpi;
-            x += self.seg(pm, p, x, cy - 16.0, &[("150 dpi", Hit::Dpi(150), d == 150), ("300 dpi", Hit::Dpi(300), d == 300)]) + 16.0;
+            x += self.seg(pm, p, x, cy - CTL_H / 2.0, &[("150 dpi", Hit::Dpi(150), d == 150), ("300 dpi", Hit::Dpi(300), d == 300)]) + 16.0;
             let (ew, eh) = self.export_px();
             let info = format!("{} {} · {} × {} px", self.doc.size.name(), if self.doc.portrait { "portrait" } else { "landscape" }, ew, eh);
             x += self.fonts.draw(pm, &info, x, base, 12.0, Weight::Regular, p.muted, 1.0, 0.0, s) + 16.0;
@@ -2543,26 +3342,62 @@ impl App {
         }
 
         let t = self.tool();
+        // the Arabic pen has many settings: on a narrow window the row tightens
+        self.strip_tight = if t == Tool::Qalam {
+            if w >= 1500.0 { 0 } else if w >= 1000.0 { 1 } else { 2 }
+        } else {
+            0
+        };
         if t == Tool::Colour {
             knob::colour_badge(pm, s, x + 9.0, cy, 9.0, self.ink, p.panel);
         } else {
             icons::draw(pm, t.icon(), x + 9.0, cy, 18.0, p.text, 1.0, s);
         }
         x += 26.0;
-        x += self.fonts.draw(pm, t.name(), x, base, 13.0, Weight::Bold, p.text, 1.0, 0.0, s) + 22.0;
+        if self.strip_tight == 0 {
+            x += self.fonts.draw(pm, t.name(), x, base, 13.0, Weight::Bold, p.text, 1.0, 0.0, s) + 22.0;
+        } else {
+            x += 6.0;
+        }
 
-        // settings as buttons: press one and turn the left knob
+        // settings as mini knobs, in groups: press one to turn it on the big left knob,
+        // or turn it right here
         let st = self.sets[self.tool_idx];
         if t.draws() {
-            x += self.chip(pm, p, x, cy, "SIZE", &fmt_size(st.size), 0, None) + 8.0;
+            x += self.kctl(pm, p, x, cy, "SIZE", &fmt_size(st.size), 0, Face::Dot);
             if t.has_opacity() {
-                x += self.chip(pm, p, x, cy, "OPACITY", &format!("{} %", st.opacity), 1, None) + 8.0;
+                x += self.kctl(pm, p, x, cy, "OPACITY", &format!("{} %", st.opacity), 1, Face::Dot);
             }
         }
         if t != Tool::Eraser {
             let name = self.ink_name.clone();
-            x += self.chip(pm, p, x, cy, "INK", &name, 3, Some(self.ink)) + 12.0;
+            x += self.kctl(pm, p, x, cy, "INK", &name, 3, Face::Ink(self.ink));
         }
+        if t == Tool::Qalam {
+            // the pen's style
+            x += self.divider(pm, p, x, cy);
+            let cur = self.current_preset();
+            let pr = cur.map_or("Custom".to_string(), |i| PRESETS[i].name.to_string());
+            x += self.kctl(pm, p, x, cy, "PRESET", &pr, 8, Face::Preset(cur.unwrap_or(self.last_preset)));
+            let fxi = InkFx::ALL.iter().position(|f| *f == self.qalam_fx).unwrap_or(0);
+            let fx = self.qalam_fx.name().to_string();
+            x += self.kctl(pm, p, x, cy, "EFFECT", &fx, 4, Face::Fx(fxi));
+            // its shape
+            x += self.divider(pm, p, x, cy);
+            let rot = self.value_of(9);
+            let rot = if rot <= 0.0 { "Off".to_string() } else { format!("{} %", rot as i32) };
+            x += self.kctl(pm, p, x, cy, "ROTATE", &rot, 9, Face::Dot);
+            let end = end_text(self.qalam_shape.taper_out);
+            x += self.kctl(pm, p, x, cy, "END", &end, 10, Face::Dot);
+            // its 3D
+            x += self.divider(pm, p, x, cy);
+            let pct = |v: f32| if v <= 0.0 { "Off".to_string() } else { format!("{} %", (v * 100.0).round() as i32) };
+            let (b, l, sh) = (pct(self.qalam_relief.bump), pct(self.qalam_relief.light), pct(self.qalam_relief.shadow));
+            x += self.kctl(pm, p, x, cy, "BUMP", &b, 5, Face::Dot);
+            x += self.kctl(pm, p, x, cy, "LIGHT", &l, 6, Face::Dot);
+            x += self.kctl(pm, p, x, cy, "SHADOW", &sh, 7, Face::Dot);
+        }
+        x += 6.0;
         if self.colour_mode() {
             x += self.search_field(pm, p, x, cy, 270.0) + 14.0;
             if self.chips.is_empty() {
@@ -2572,6 +3407,11 @@ impl App {
         }
         let hint = match (self.armed_k(), t) {
             (Some(3), _) => "Turn the left knob to pick a colour · draw or press the knob for zoom".to_string(),
+            (Some(4), _) => "Turn the left knob or tap an ink · draw or press the knob for zoom".to_string(),
+            (Some(8), _) => "Turn the left knob or tap a preset · draw or press the knob for zoom".to_string(),
+            (Some(9), _) => "Turn the left knob: 0 keeps the nib's angle, 100 turns it fully with the stroke".to_string(),
+            (Some(11), _) => "Turn the left knob: the height of the rows ruled on the paper (a guide, not exported)".to_string(),
+            (Some(10), _) => "Turn the left knob: how long the stroke narrows to a point as it ends (in nib widths)".to_string(),
             (Some(_), _) => "Turn the left knob · draw or press the knob to go back to zoom".to_string(),
             (None, Tool::Lasso) => "Draw round strokes to select them, then drag to move.".to_string(),
             (None, Tool::Hand) => key("Drag to move the sheet. ⌘0 fits the sheet.", "Drag to move the sheet. Ctrl+0 fits the sheet.").to_string(),
@@ -2623,8 +3463,8 @@ impl App {
         }
     }
 
-    /// The three vertically aligned knobs on the left: Size (top, small),
-    /// Colour (middle, medium), and Zoom (bottom, large).
+    /// The five stacked knobs on the left: Angle, Opacity, Size (small), Colour
+    /// (medium, ringed with colours) and Zoom (the Tool Knob's twin) at the bottom.
     fn draw_zoom_knob(&mut self, pm: &mut PixmapMut, p: &Pal) {
         for which in LeftKnob::ALL {
             self.draw_one_left_knob(pm, p, which);
@@ -2632,15 +3472,22 @@ impl App {
     }
 
     fn draw_one_left_knob(&mut self, pm: &mut PixmapMut, p: &Pal, which: LeftKnob) {
-        let Some(((cx, cy), r, _)) = self.left_knob_geom(which) else { return };
+        let Some(stack) = self.left_stack() else { return };
+        if !stack.shown[which.idx()] {
+            return;
+        }
+        let (cx, cy, r, k) = (stack.x[which.idx()], stack.cy[which.idx()], stack.r[which.idx()], stack.k[which.idx()]);
+        // the knob's full-size radius decides its style; every distance and type size
+        // round it follows `k` when the stack is shrunk to fit (type never below ~7 pt)
+        let r0 = r / k;
         let s = self.scale;
-        let small = r < KR;
+        let small = r0 < KR;
         let mode = self.left_knob_mode(which);
         let pt = |deg: f32, rr: f32| {
             let a = deg.to_radians();
             (cx + rr * a.sin(), cy - rr * a.cos())
         };
-        let ring = r + if small { 5.0 } else { 8.0 };
+        let ring = r + k * if small { 5.0 } else { 8.0 };
         let line = |pm: &mut PixmapMut, a: (f32, f32), b: (f32, f32), w: f32, c: tiny_skia::Color| {
             let mut pb = PathBuilder::new();
             pb.move_to(a.0, a.1);
@@ -2650,20 +3497,70 @@ impl App {
                 pm.stroke_path(&path, &solid(c), &st, Transform::from_scale(s, s), None);
             }
         };
-        if mode == KnobMode::Colour {
+        if mode == KnobMode::Preset {
+            let chip_ring = r + k * 32.0;
+            let base_r = (k * 18.0).max(11.0);
+            self.ensure_preset_previews(base_r + 2.5 * k);
+            let cur = self.current_preset();
+            for i in 0..PRESETS.len() {
+                let (x, y) = pt(225.0 + PRESET_STEP * i as f32, chip_ring);
+                let on = cur == Some(i);
+                let hov = self.hover == Some(Hit::PresetChip(i));
+                let rr = if on { base_r + 2.5 * k } else if hov { base_r + 1.5 * k } else { base_r };
+                fill_circle(pm, s, x, y + 1.5, rr + 0.5, color(0, p.shadow * 0.9));
+                if on {
+                    stroke_circle(pm, s, x, y, rr + 3.0 * k, color(p.text, 1.0), 1.5);
+                }
+                if let Some((_, _, imgs)) = &self.preset_previews {
+                    let img = &imgs[i];
+                    let sc = rr / (img.width() as f32 / s / 2.0);
+                    let tf = Transform::from_row(sc, 0.0, 0.0, sc, (x - rr) * s, (y - rr) * s);
+                    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+                    pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
+                }
+                stroke_circle(pm, s, x, y, rr, color(0, 0.18), 1.0);
+                self.circles.push((x, y, base_r + 3.0, Hit::PresetChip(i)));
+            }
+        } else if mode == KnobMode::Effect {
+            // the Arabic pen's inks floating round the knob, each a small live preview;
+            // the one in use is larger and ringed
+            let chip_ring = r + k * 32.0;
+            let base_r = (k * 18.0).max(11.0);
+            self.ensure_fx_previews(base_r + 2.5 * k);
+            let cur = self.qalam_fx;
+            for (i, f) in InkFx::ALL.iter().enumerate() {
+                let (x, y) = pt(225.0 + FX_STEP * i as f32, chip_ring);
+                let on = *f == cur;
+                let hov = self.hover == Some(Hit::FxChip(i));
+                let rr = if on { base_r + 2.5 * k } else if hov { base_r + 1.5 * k } else { base_r };
+                fill_circle(pm, s, x, y + 1.5, rr + 0.5, color(0, p.shadow * 0.9));
+                if on {
+                    stroke_circle(pm, s, x, y, rr + 3.0 * k, color(p.text, 1.0), 1.5);
+                }
+                if let Some((_, _, _, imgs)) = &self.fx_previews {
+                    let img = &imgs[i];
+                    let sc = rr / (img.width() as f32 / s / 2.0);
+                    let tf = Transform::from_row(sc, 0.0, 0.0, sc, (x - rr) * s, (y - rr) * s);
+                    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+                    pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
+                }
+                stroke_circle(pm, s, x, y, rr, color(0, 0.18), 1.0);
+                self.circles.push((x, y, base_r + 3.0, Hit::FxChip(i)));
+            }
+        } else if mode == KnobMode::Colour {
             // colours floating round the Colour knob; the one in use is larger and ringed
             let n = self.chips.len().min(RING_N);
             let chips: Vec<(String, u32)> = self.chips.iter().take(n).cloned().collect();
-            let chip_ring = r + if r < 50.0 { 20.0 } else { 28.0 };
-            let base_r = if r < 50.0 { 7.5 } else { 10.0 };
+            let chip_ring = r + k * if r0 < 50.0 { 20.0 } else { 28.0 };
+            let base_r = (k * if r0 < 50.0 { 7.5 } else { 10.0 }).max(5.5);
             for (i, (_, c)) in chips.iter().enumerate() {
                 let (x, y) = pt(225.0 + RING_STEP * i as f32, chip_ring);
                 let on = *c == self.ink;
                 let hov = self.hover == Some(Hit::Chip(i));
-                let rr = if on { base_r + 2.5 } else if hov { base_r + 1.5 } else { base_r };
+                let rr = if on { base_r + 2.5 * k } else if hov { base_r + 1.5 * k } else { base_r };
                 fill_circle(pm, s, x, y + 1.5, rr + 0.5, color(0, p.shadow * 0.9));
                 if on {
-                    stroke_circle(pm, s, x, y, rr + 3.0, color(p.text, 1.0), 1.5);
+                    stroke_circle(pm, s, x, y, rr + 3.0 * k, color(p.text, 1.0), 1.5);
                 }
                 fill_circle(pm, s, x, y, rr, color(*c, 1.0));
                 stroke_circle(pm, s, x, y, rr, color(0, 0.18), 1.0);
@@ -2688,19 +3585,26 @@ impl App {
             }
             for i in 0..=36 {
                 let deg = 225.0 + 270.0 * i as f32 / 36.0;
-                line(pm, pt(deg, ring), pt(deg, ring + 3.5), 1.0, color(p.muted, 0.45));
+                line(pm, pt(deg, ring), pt(deg, ring + 3.5 * k), 1.0, color(p.muted, 0.45));
             }
             let marks: Vec<(f32, &str)> = match mode {
+                KnobMode::Bump => vec![(225.0, "0"), (315.0, "50"), (405.0, "100"), (495.0, "150")],
+                KnobMode::Rotate => vec![(225.0, "0"), (292.5, "25"), (360.0, "50"), (427.5, "75"), (495.0, "100")],
+                KnobMode::Rows => vec![(225.0, "Off"), (292.5, "50"), (360.0, "100"), (427.5, "150"), (495.0, "200")],
+                KnobMode::EndTaper => vec![(225.0, "0"), (279.0, "2"), (333.0, "4"), (387.0, "6"), (441.0, "8"), (495.0, "10")],
+                KnobMode::Light | KnobMode::Shadow => vec![(225.0, "0"), (292.5, "25"), (360.0, "50"), (427.5, "75"), (495.0, "100")],
+                KnobMode::NibWidth => vec![(Self::size_angle(0.5), "0.5"), (Self::size_angle(2.0), "2"), (Self::size_angle(8.0), "8"), (Self::size_angle(48.0), "48")],
+                KnobMode::NibHeight => vec![(Self::nib_h_angle(0.2), "0.2"), (Self::nib_h_angle(1.0), "1"), (Self::nib_h_angle(4.0), "4"), (Self::nib_h_angle(12.0), "12")],
                 KnobMode::Angle => vec![(Self::angle_angle(0.0), "0"), (Self::angle_angle(45.0), "45"), (Self::angle_angle(90.0), "90"), (Self::angle_angle(135.0), "135"), (Self::angle_angle(180.0), "180")],
                 KnobMode::Size => vec![(Self::size_angle(0.5), "0.5"), (Self::size_angle(1.0), "1"), (Self::size_angle(2.0), "2"), (Self::size_angle(4.0), "4"), (Self::size_angle(8.0), "8"), (Self::size_angle(16.0), "16"), (Self::size_angle(48.0), "48")],
                 KnobMode::Opacity | KnobMode::PicOpacity => vec![(Self::pct_angle(5.0), "5"), (Self::pct_angle(25.0), "25"), (Self::pct_angle(50.0), "50"), (Self::pct_angle(75.0), "75"), (Self::pct_angle(100.0), "100")],
                 _ if small => vec![(Self::zoom_angle(0.1), "10"), (Self::zoom_angle(0.5), "50"), (Self::zoom_angle(1.0), "100"), (Self::zoom_angle(2.0), "200"), (Self::zoom_angle(8.0), "800")],
                 _ => vec![(Self::zoom_angle(0.1), "10"), (Self::zoom_angle(0.25), "25"), (Self::zoom_angle(0.5), "50"), (Self::zoom_angle(1.0), "100"), (Self::zoom_angle(2.0), "200"), (Self::zoom_angle(4.0), "400"), (Self::zoom_angle(8.0), "800")],
             };
-            let fs = if small { 8.5 } else { 10.0 };
+            let fs = (k * if small { 8.5 } else { 10.0 }).max(7.0);
             for (deg, label) in &marks {
-                line(pm, pt(*deg, ring), pt(*deg, ring + if small { 6.0 } else { 8.0 }), 1.4, color(p.muted, 0.9));
-                let (lx, ly) = pt(*deg, ring + if small { 14.0 } else { 20.0 });
+                line(pm, pt(*deg, ring), pt(*deg, ring + k * if small { 6.0 } else { 8.0 }), 1.4, color(p.muted, 0.9));
+                let (lx, ly) = pt(*deg, ring + k * if small { 14.0 } else { 20.0 });
                 self.fonts.draw_c(pm, label, lx, ly + fs * 0.36, fs, Weight::Regular, if armed { p.text } else { p.muted }, 1.0, 0.0, s);
             }
             if mode == KnobMode::Zoom {
@@ -2710,8 +3614,8 @@ impl App {
                     let (sw, sh) = self.doc.wh();
                     ((aw - 64.0) / sw).min((ah - 64.0) / sh).clamp(ZMIN, ZMAX)
                 };
-                let (fx, fy) = pt(Self::zoom_angle(fz), ring - 4.5);
-                fill_circle(pm, s, fx, fy, 2.6, color(p.sel, 1.0));
+                let (fx, fy) = pt(Self::zoom_angle(fz), ring - 4.5 * k);
+                fill_circle(pm, s, fx, fy, (2.6 * k).max(1.8), color(p.sel, 1.0));
             }
         }
         // the puck itself
@@ -2736,13 +3640,40 @@ impl App {
         let (title, value) = match mode {
             KnobMode::Zoom => ("ZOOM".to_string(), format!("{} %", (self.zoom * 100.0).round() as i32)),
             KnobMode::Angle => ("ANGLE".to_string(), format!("{}°", self.qalam_angle.round() as i32)),
+            KnobMode::NibWidth => ("WIDTH".to_string(), fmt_size(self.sets[Tool::Qalam.index()].size)),
+            KnobMode::Preset => {
+                let name = match self.hover {
+                    Some(Hit::PresetChip(i)) => PRESETS.get(i).map_or("", |pr| pr.name).to_string(),
+                    _ => self.current_preset().map_or("Custom".to_string(), |i| PRESETS[i].name.to_string()),
+                };
+                ("PRESET".to_string(), name)
+            }
+            KnobMode::Effect => {
+                // the ink under the pointer, or the one in use
+                let f = match self.hover {
+                    Some(Hit::FxChip(i)) => InkFx::ALL.get(i).copied().unwrap_or(self.qalam_fx),
+                    _ => self.qalam_fx,
+                };
+                ("EFFECT".to_string(), f.name().to_string())
+            }
+            KnobMode::Bump => ("BUMP".to_string(), format!("{} %", self.value_of(5) as i32)),
+            KnobMode::EndTaper => ("END".to_string(), end_text(self.qalam_shape.taper_out)),
+            KnobMode::Rows => ("LINES".to_string(), rows_text(self.rows)),
+            KnobMode::Rotate => ("ROTATE".to_string(), if self.value_of(9) <= 0.0 { "Off".to_string() } else { format!("{} %", self.value_of(9) as i32) }),
+            KnobMode::Light => ("LIGHT".to_string(), format!("{} %", self.value_of(6) as i32)),
+            KnobMode::Shadow => ("SHADOW".to_string(), format!("{} %", self.value_of(7) as i32)),
+            KnobMode::NibHeight => ("HEIGHT".to_string(), fmt_size(self.qalam_nib_h)),
             KnobMode::Size => ("SIZE".to_string(), fmt_size(st.size)),
             KnobMode::Opacity => ("OPACITY".to_string(), format!("{} %", st.opacity)),
             KnobMode::PicOpacity => ("PICTURE".to_string(), format!("{} %", self.value_of(2))),
             KnobMode::Colour => ("COLOUR".to_string(), self.ink_name.clone()),
         };
-        let vfs = if r < 50.0 { 9.0 } else if small { 9.5 } else { 10.5 };
-        let tfs = if r < 50.0 { 9.5 } else if small { 10.5 } else { 11.5 };
+        let vfs = (k * if r0 < 50.0 { 9.0 } else if small { 9.5 } else { 10.5 }).max(7.0);
+        let mut tfs = (k * if r0 < 50.0 { 9.5 } else if small { 10.5 } else { 11.5 }).max(7.5);
+        // a shrunk knob: the title narrows until it sits inside the puck
+        while tfs > 6.5 && self.fonts.measure(&title, tfs, Weight::Bold, 0.2) > r * 1.6 {
+            tfs -= 0.25;
+        }
         let mut value = value;
         while value.chars().count() > 3 && self.fonts.measure(&value, vfs, Weight::Regular, 0.0) > r * 1.3 {
             value.pop();
@@ -2751,11 +3682,11 @@ impl App {
                 value.push('…');
             }
         }
-        if r < 38.0 {
-            self.fonts.draw_c(pm, &value, cx, cy + 4.5, 11.0, Weight::Bold, 0xf1f1f1, 1.0, 0.0, s);
+        if r0 < 38.0 && !matches!(which, LeftKnob::NibW | LeftKnob::NibH) {
+            self.fonts.draw_c(pm, &value, cx, cy + 4.5 * k, (11.0 * k).max(8.0), Weight::Bold, 0xf1f1f1, 1.0, 0.0, s);
         } else {
-            self.fonts.draw_c(pm, &title, cx, cy + if small { 0.0 } else { 2.0 }, tfs, Weight::Bold, 0xf1f1f1, 1.0, 0.2, s);
-            self.fonts.draw_c(pm, &value, cx, cy + if small { 14.5 } else { 19.0 }, vfs, Weight::Regular, 0xffffff, 0.6, 0.0, s);
+            self.fonts.draw_c(pm, &title, cx, cy + k * if small { 0.0 } else { 2.0 }, tfs, Weight::Bold, 0xf1f1f1, 1.0, 0.2, s);
+            self.fonts.draw_c(pm, &value, cx, cy + k * if small { 14.5 } else { 19.0 }, vfs, Weight::Regular, 0xffffff, 0.6, 0.0, s);
         }
     }
 
@@ -2782,7 +3713,11 @@ impl App {
         }
         let pad = last.size * self.zoom * 0.5;
         let (ax, _, aw, _) = self.fit_area();
-        let label = "Smooth";
+        let label = match self.smooth_strength {
+            Some(st) => format!("Smooth {} %", (st * 100.0).round() as i32),
+            None => "Smooth".to_string(),
+        };
+        let label = label.as_str();
         let bw = self.fonts.measure(label, 12.0, Weight::Bold, 0.0) + 26.0;
         let bx = ((min_x + max_x) * 0.5 - bw * 0.5).clamp(ax + 8.0, (ax + aw - bw - 8.0).max(ax + 8.0));
         let by = (max_y + pad + 24.0).clamp(TB + 24.0, self.h - SH - 24.0);
@@ -2790,50 +3725,45 @@ impl App {
         self.card_btn(pm, p, bx, by, label, Hit::SmoothQalam);
     }
 
+    /// The Qalam's pointer, as in calligraphy apps: the nib itself, a flat grey bar at
+    /// the nib's size and angle with a small white + at its centre. While drawing only
+    /// the + is left, so the bar never hides the ink coming out of the nib.
     fn draw_qalam_cursor(&self, pm: &mut PixmapMut, _p: &Pal) {
-        if self.test || self.closing || self.export_mode || self.placing.is_some() || self.tool() != Tool::Qalam {
+        if (self.test && !self.test_pointer) || self.closing || self.export_mode || self.placing.is_some() || self.cursor() != Cursor::Hidden {
             return;
         }
         let (x, y) = self.ptr;
-        if y <= TB || y >= self.h - SH || self.hover.is_some() {
-            return;
-        }
-        let (kx, ky) = self.knob_c();
-        if dist(x, y, kx, ky) <= KR {
-            return;
-        }
-        for which in LeftKnob::ALL {
-            if let Some(((zx, zy), zr, _)) = self.left_knob_geom(which) {
-                if dist(x, y, zx, zy) <= zr {
-                    return;
-                }
+        let s = self.scale;
+        let tf = Transform::from_scale(s, s);
+        let drawing = matches!(self.drag, Drag::Draw);
+        if !drawing {
+            let hw = (self.sets[self.tool_idx].size * self.zoom * 0.5).max(4.0);
+            let ht = (self.qalam_nib_h * self.zoom * 0.5).max(1.0);
+            let ((nx_u, ny_u), (tx_u, ty_u)) = stroke::qalam_nib_axes(self.qalam_angle);
+            let (nx, ny) = (nx_u * hw, ny_u * hw);
+            let (tx, ty) = (tx_u * ht, ty_u * ht);
+            let mut pb = PathBuilder::new();
+            pb.move_to(x - nx - tx, y - ny - ty);
+            pb.line_to(x + nx - tx, y + ny - ty);
+            pb.line_to(x + nx + tx, y + ny + ty);
+            pb.line_to(x - nx + tx, y - ny + ty);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                pm.fill_path(&path, &solid(color(0x6b6e75, 0.92)), FillRule::Winding, tf, None);
             }
         }
-        let s = self.scale;
-        let hw = (self.sets[self.tool_idx].size * self.zoom * 0.5).max(3.0);
-        let ht = (hw * 0.14).max(1.5);
-        let ((nx_u, ny_u), (tx_u, ty_u)) = stroke::qalam_nib_axes(self.qalam_angle);
-        let (nx, ny) = (nx_u * hw, ny_u * hw);
-        let (tx, ty) = (tx_u * ht, ty_u * ht);
-        let mut pb = PathBuilder::new();
-        pb.move_to(x - nx - tx, y - ny - ty);
-        pb.line_to(x + nx - tx, y + ny - ty);
-        pb.line_to(x + nx + tx, y + ny + ty);
-        pb.line_to(x - nx + tx, y - ny + ty);
-        pb.close();
-        if let Some(path) = pb.finish() {
-            pm.fill_path(&path, &solid(color(0x222226, 0.72)), FillRule::Winding, Transform::from_scale(s, s), None);
-            let st = SkStroke { width: 1.0, ..Default::default() };
-            pm.stroke_path(&path, &solid(color(0xffffff, 0.85)), &st, Transform::from_scale(s, s), None);
-        }
+        // the + : white, with a faint dark edge so it also shows on white paper
+        let arm = 4.0;
         let mut ch = PathBuilder::new();
-        ch.move_to(x - 3.5, y);
-        ch.line_to(x + 3.5, y);
-        ch.move_to(x, y - 3.5);
-        ch.line_to(x, y + 3.5);
+        ch.move_to(x - arm, y);
+        ch.line_to(x + arm, y);
+        ch.move_to(x, y - arm);
+        ch.line_to(x, y + arm);
         if let Some(path) = ch.finish() {
-            let st = SkStroke { width: 1.0, ..Default::default() };
-            pm.stroke_path(&path, &solid(color(0xffffff, 0.9)), &st, Transform::from_scale(s, s), None);
+            let edge = SkStroke { width: 2.6, line_cap: LineCap::Round, ..Default::default() };
+            pm.stroke_path(&path, &solid(color(0x000000, 0.18)), &edge, tf, None);
+            let st = SkStroke { width: 1.2, line_cap: LineCap::Round, ..Default::default() };
+            pm.stroke_path(&path, &solid(color(0xffffff, 0.95)), &st, tf, None);
         }
     }
 
@@ -3060,6 +3990,12 @@ impl App {
             fmt: FMTS[self.fmt].into(),
             dpi: self.dpi,
             save_dir: Some(self.save_dir.display().to_string()),
+            qalam_angle: Some(self.qalam_angle),
+            qalam_nib_h: Some(self.qalam_nib_h),
+            qalam_fx: Some(self.qalam_fx.key().to_string()),
+            qalam_relief: Some(self.qalam_relief),
+            qalam_shape: Some(self.qalam_shape),
+            rows: Some(self.rows),
         };
         let _ = store::save(&self.data_dir.join("settings.json"), &st);
     }
@@ -3232,7 +4168,7 @@ impl App {
                     [ax + (bx - ax) * t - uy * wv, ay + (by - ay) * t + ux * wv, 0.6]
                 })
                 .collect();
-            Arc::new(Stroke { tool: Tool::Pencil, color: 0x3c4046, size, opacity: op, pts, pen: false, angle: 70.0 })
+            Arc::new(Stroke { tool: Tool::Pencil, color: 0x3c4046, size, opacity: op, pts, pen: false, angle: 70.0, nib_h: 0.0, fx: InkFx::Plain, relief: Relief::default(), shape: Shape::default() })
         };
         let (nx, nt, nb) = (0.34, 0.22, 0.80);
         out.push(line(0.03, 0.56, 0.66, 0.56, 0.0, 1.0, 0.4, &mut rnd));
@@ -3262,7 +4198,7 @@ impl App {
                 [(0.39 + 0.075 * r * a.cos()) * sw, (0.745 + 0.095 * r * a.sin()) * sh, 0.6]
             })
             .collect();
-        out.push(Arc::new(Stroke { tool: Tool::Marker, color: 0xe5252a, size: 7.0, opacity: 0.45, pts: lp, pen: false, angle: 70.0 }));
+        out.push(Arc::new(Stroke { tool: Tool::Marker, color: 0xe5252a, size: 7.0, opacity: 0.45, pts: lp, pen: false, angle: 70.0, nib_h: 0.0, fx: InkFx::Plain, relief: Relief::default(), shape: Shape::default() }));
         self.doc.set(out);
         self.after_change();
     }

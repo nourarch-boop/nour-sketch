@@ -34,8 +34,16 @@ save:/tmp/out/sketch.png; save:/tmp/out/sketch.jpg; save:/tmp/out/sketch.tiff; \
 paste:/tmp/out/sketch.png; shot:/tmp/out/screen-paste.png; done; \
 look:ps; shot:/tmp/out/screen-photoshop.png; look:light; tool:colour; text:concrete; shot:/tmp/out/screen-colour.png; close; print'" \
   | tee "$R/snapshot.txt"
+# 2b. the Arabic pen: presets, inks, 3D, rows, smoothing, and a saved file
+as "~/.local/bin/nour-sketch --snapshot --data-dir /tmp/na --script '\
+tool:qalam; rows:50; preset:3; stroke:qalam:0.15,0.2 0.3,0.25 0.45,0.2 0.6,0.3; \
+preset:2; stroke:qalam:0.15,0.45 0.3,0.5 0.45,0.45 0.6,0.55; \
+preset:5; stroke:qalam:0.15,0.7 0.3,0.75 0.45,0.7 0.6,0.8; smoothslide:120; \
+preset:6; taperout:3; twist:0.5; stroke:qalam:0.75,0.8 0.78,0.5 0.74,0.2; \
+arm:preset; shot:/tmp/out/screen-arabic-pen.png; save:/tmp/out/arabic-pen.png; print'" \
+  | tee "$R/arabic-pen.txt"
 cp /tmp/out/* "$R/"
-identify "$R"/sketch.* | tee "$R/files.txt"
+identify "$R"/sketch.* "$R"/arabic-pen.png | tee "$R/files.txt"
 
 # 3. a real window on X11 with software graphics (Mesa lavapipe / llvmpipe)
 Xvfb :99 -ac -screen 0 1600x1000x24 >/dev/null 2>&1 &

@@ -229,6 +229,18 @@ impl Doc {
         }
     }
 
+    /// Changes the most recent stroke without an undo step (for live previews that
+    /// already took one undo step when they started).
+    pub fn edit_last_stroke(&mut self, mut f: impl FnMut(&mut Stroke)) -> bool {
+        if let Some(last) = self.strokes.last_mut() {
+            f(Arc::make_mut(last));
+            self.version += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set(&mut self, strokes: Vec<Arc<Stroke>>) {
         self.remember();
         self.strokes = strokes;

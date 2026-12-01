@@ -7,6 +7,7 @@ mod colours;
 mod doc;
 mod draw;
 mod icons;
+mod inkfx;
 mod inputlog;
 mod knob;
 mod script;
@@ -95,9 +96,41 @@ fn parse_args() -> Opts {
 }
 
 #[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGDisplayIsBuiltin(display: u32) -> u32;
+    fn CGDisplayScreenSize(display: u32) -> CGSize;
+}
+
+/// How much larger to draw the interface on the window's screen, so it has a
+/// comfortable physical size: a small screen set to a high resolution (the 13-inch
+/// Wacom at 2560 × 1440 points packs about 8.7 points per millimetre) gets everything
+/// enlarged, up to 1.5 ×. Ordinary screens stay at 1: a MacBook at its default (about
+/// 5) or at "more space" (about 6), or a 27-inch monitor (about 4.3).
+/// NOUR_SKETCH_UI_SCALE overrides it (for trying other sizes).
+fn ui_scale(win: &Window) -> f32 {
+    if let Some(v) = std::env::var("NOUR_SKETCH_UI_SCALE").ok().and_then(|v| v.parse::<f32>().ok()) {
+        return v.clamp(0.75, 2.0);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(m) = win.current_monitor() {
+        use winit::platform::macos::MonitorHandleExtMacOS;
+        let mm = unsafe { CGDisplayScreenSize(m.native_id()) }.width as f32;
+        if mm > 50.0 {
+            let points = m.size().width as f32 / m.scale_factor() as f32;
+            return ((points / mm) / 6.0).clamp(1.0, 1.5);
+        }
+    }
+    let _ = win;
+    1.0
 }
 
 /// True for the laptop's own screen (test windows go there, never on an external monitor).
@@ -156,6 +189,8 @@ struct Runner {
     tablet: Option<tablet::WaylandTablet>,
     cursor: Cursor,
     quit_at: Option<Instant>,
+    /// The interface scale for the window's screen (see ui_scale).
+    ui: f32,
 }
 
 fn cursor_icon(c: Cursor) -> CursorIcon {
@@ -165,6 +200,7 @@ fn cursor_icon(c: Cursor) -> CursorIcon {
         Cursor::Grab => CursorIcon::Grab,
         Cursor::Grabbing => CursorIcon::Grabbing,
         Cursor::Crosshair => CursorIcon::Crosshair,
+        Cursor::Hidden => CursorIcon::Default,
         Cursor::Text => CursorIcon::Text,
         Cursor::Move => CursorIcon::Move,
         Cursor::Scrub => CursorIcon::EwResize,
@@ -221,8 +257,14 @@ impl Runner {
         }
         let c = app.cursor();
         if c != self.cursor {
+            // the Qalam draws its own nib pointer, so the system one hides meanwhile
+            if c == Cursor::Hidden || self.cursor == Cursor::Hidden {
+                win.set_cursor_visible(c != Cursor::Hidden);
+            }
             self.cursor = c;
-            win.set_cursor(cursor_icon(c));
+            if c != Cursor::Hidden {
+                win.set_cursor(cursor_icon(c));
+            }
         }
         if app.dirty {
             win.request_redraw();
@@ -231,6 +273,7 @@ impl Runner {
 
     #[cfg(target_os = "linux")]
     fn poll_tablet(&mut self, el: &ActiveEventLoop) {
+        let ui = self.ui;
         let Some(tab) = self.tablet.as_mut() else { return };
         let events = tab.poll();
         if events.is_empty() {
@@ -239,8 +282,9 @@ impl Runner {
         if let Some(app) = self.app.as_mut() {
             for ev in events {
                 match ev {
-                    tablet::TabletEvent::Move { x, y, pressure } => app.pen_move(x, y, pressure),
-                    tablet::TabletEvent::Down { x, y, pressure, eraser } => app.pen_down(x, y, pressure, eraser),
+                    // (positions in window points; the interface scale applies here too)
+                    tablet::TabletEvent::Move { x, y, pressure } => app.pen_move(x / ui, y / ui, pressure),
+                    tablet::TabletEvent::Down { x, y, pressure, eraser } => app.pen_down(x / ui, y / ui, pressure, eraser),
                     tablet::TabletEvent::Up => app.pen_up(),
                 }
             }
@@ -299,8 +343,18 @@ impl ApplicationHandler for Runner {
             }
         }
         let window = Arc::new(el.create_window(attrs).expect("window"));
+        self.ui = ui_scale(&window);
+        if self.ui > 1.01 && !self.opts.test_window {
+            // a larger interface needs a larger window to keep the same room
+            if let Some(m) = window.current_monitor() {
+                let msf = m.scale_factor();
+                let (mw, mh) = (m.size().width as f64 / msf, m.size().height as f64 / msf);
+                let ui = self.ui as f64;
+                let _ = window.request_inner_size(LogicalSize::new((1440.0 * ui).min(mw - 40.0), (900.0 * ui).min(mh - 80.0)));
+            }
+        }
         let size = window.inner_size();
-        let sf = window.scale_factor() as f32;
+        let sf = window.scale_factor() as f32 * self.ui;
         let surface = SurfaceTexture::new(size.width.max(1), size.height.max(1), window.clone());
         // Metal on the Mac, Vulkan on Linux; OpenGL as a fallback where Vulkan is missing.
         let pixels = PixelsBuilder::new(size.width.max(1), size.height.max(1), surface)
@@ -332,7 +386,21 @@ impl ApplicationHandler for Runner {
             inputlog::line(&format!("winit {:?}", event));
         }
         let Some(win) = self.window.clone() else { return };
-        let sf = win.scale_factor() as f32;
+        // the window may have moved to another screen: measure again
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Resized(_)) {
+            let ui = ui_scale(&win);
+            if (ui - self.ui).abs() > 0.01 {
+                self.ui = ui;
+                let sz = win.inner_size();
+                if let Some(app) = self.app.as_mut() {
+                    let es = win.scale_factor() as f32 * ui;
+                    app.resize(sz.width as f32 / es, sz.height as f32 / es, es);
+                    app.dirty = true;
+                }
+                win.request_redraw();
+            }
+        }
+        let sf = win.scale_factor() as f32 * self.ui;
         match event {
             WindowEvent::CloseRequested => {
                 if let Some(app) = self.app.as_mut() {
@@ -541,6 +609,7 @@ fn main() {
         app: None,
         #[cfg(target_os = "linux")]
         tablet: None,
+        ui: 1.0,
         cursor: Cursor::Default,
         quit_at: None,
     };

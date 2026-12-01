@@ -3,7 +3,7 @@ name: Linux build and test
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: ['**']   # main, and test branches (each to its own draft release)
 
 permissions:
   contents: write
@@ -33,11 +33,21 @@ jobs:
         if: always()
         run: sudo chown -R "$(id -u)" results 2>/dev/null; cd results 2>/dev/null && zip -r ../linux-test-results.zip . || true
 
-      - name: Put the installer and results on the draft release
+      - name: Put the installer and results on a draft release
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
         run: |
-          gh release view v1.0 >/dev/null 2>&1 || gh release create v1.0 --draft --title "Nour Sketch V1.0" --notes "Draft. Linux installer built and tested by GitHub Actions."
-          gh release upload v1.0 dist/*Setup.run dist/*.sha256 "linux/INSTALL ON LINUX.txt" --clobber || true
-          [ -f linux-test-results.zip ] && gh release upload v1.0 linux-test-results.zip --clobber || true
+          # main goes to the draft release v1.0; any other branch to its own draft
+          # release test-<branch>, so testing a branch never replaces main's installer
+          if [ "$BRANCH" = "main" ]; then
+            TAG=v1.0; TITLE="Nour Sketch V1.0"; NOTES="Draft. Linux installer built and tested by GitHub Actions."
+          else
+            TAG="test-$(printf '%s' "$BRANCH" | tr '[:upper:]/ ' '[:lower:]--')"
+            TITLE="Nour Sketch test build: $BRANCH"
+            NOTES="Draft test build of the $BRANCH branch ($GITHUB_SHA). Linux installer built and tested by GitHub Actions."
+          fi
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TITLE" --notes "$NOTES"
+          gh release upload "$TAG" dist/*Setup.run dist/*.sha256 "linux/INSTALL ON LINUX.txt" --clobber || true
+          [ -f linux-test-results.zip ] && gh release upload "$TAG" linux-test-results.zip --clobber || true

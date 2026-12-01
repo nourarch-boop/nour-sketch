@@ -9,15 +9,31 @@ drawn by this app's own code. Saves JPG, PNG and TIFF at print resolution.
 - **Turn the knob** (drag round it, scroll on it, or ← →) to pick a tool. The dot
   on the knob points at the tool and glows in your ink colour. Tapping a
   satellite jumps straight to it. Order from 7 o'clock: Pencil, Marker, Eraser,
-  Fineliner, Brush, Charcoal, Line, Shape, Lasso, Hand, Colour.
-- **Bottom row** = the chosen tool's settings as buttons: **SIZE · OPACITY · INK**
-  (no − / +). **Press one and turn the left knob** to change it: its face shows
+  Fineliner, Brush, Arabic pen, Charcoal, Line, Shape, Lasso, Hand, Colour.
+- **Bottom row** = the chosen tool's settings as **mini knobs** in the Satellite
+  Puck look (a small puck, its scale arc filled to the value, the name and value
+  beside it): **SIZE · OPACITY · INK**. Drag on a mini knob to turn it (right or up
+  is more), or **press one and turn the big left knob**: its face shows
   the setting ("SIZE 4 px") and its scale changes (0.5–48 px, 5–100 %). For INK,
   16 colours float round the left knob (the ink in use, recent inks and the main
   colours, or what the search finds); turn to walk through them, the ink follows.
   **Drawing on the sheet, pressing the knob, pressing the button again or Esc
   gives the knob back to zoom.** Sliding left / right on a button still changes
   the value; the scroll wheel over the left knob steps it.
+- **Arabic pen**: a flat reed nib (Qalam) for Arabic calligraphy. While it is the
+  tool, the left side shows **WIDTH · HEIGHT** (the nib's long side and thickness)
+  and **ANGLE** (from the writing line, 80° by default), and the bottom row adds
+  **PRESET** (ten ready-made pens: Naskh, Dry reed, Gold leaf, Calligraffiti,
+  Watercolour, Mosaic, Smoke, Smoke outline, Ebru tile, Ink splash), **EFFECT**
+  (thirteen inks), **ROTATE** (the nib rolls with the stroke's turns; off unless
+  turned on), **END** (a smooth narrow finish, in nib widths) and the 3D
+  **BUMP · LIGHT · SHADOW** (raised letters lit from the top left, dropping a
+  shadow on the paper). The pointer is the nib itself. A pull-string stabiliser
+  steadies the hand; **Smooth** under a fresh stroke refits it with clean curves:
+  press for one step, or press and slide (right = smoother, left = less). The
+  engine is `src/inkfx.rs`.
+- **LINES** (in the paper bar): light grey rows ruled across the paper, with a row
+  height (Off – 200 px); a writing guide on screen, not exported.
 - **Colour** (satellite or INK button): type a word (sky, concrete, sunset,
   brick…) or a code (#2470E8) in the search field; the colours round the left
   knob change. Drawing while Colour is chosen uses the last pen.
@@ -54,8 +70,12 @@ drawn by this app's own code. Saves JPG, PNG and TIFF at print resolution.
   in, left to zoom out (10–800 %, lens-style scale); the small dot on the scale
   marks Fit; pressing the knob fits the whole sheet; scrolling on it zooms.
 - Top bar: sheet A4 / A3, landscape / portrait, four papers (sketch white,
-  tracing, kraft, blueprint), Light / Photoshop look, paste picture, undo, redo,
-  **Clear sheet** (clears the paper on screen, ⌘⌫; ⌘Z brings it back), export.
+  tracing, kraft, blueprint), Light / Photoshop look, paste picture, undo | redo,
+  **Clear sheet** (clears the paper on screen, ⌘⌫; ⌘Z brings it back), **Export**.
+- **Interface size**: on a small screen set to a high resolution (e.g. a 13-inch
+  pen display at 2560 × 1440 points) the whole interface is drawn up to 1.5 ×
+  larger, measured from the screen's physical size (Mac). `NOUR_SKETCH_UI_SCALE`
+  overrides it.
 - **Every start is a fresh, empty sheet.** Only the paper, sheet size and
   orientation carry over. Settings: `~/Library/Application Support/Nour Sketch/`.
 
@@ -83,8 +103,9 @@ tap) and press the controls.
   `--uninstall`). See `linux/INSTALL ON LINUX.txt`.
 - `.github/workflows/linux.yml` builds it on Linux, then `linux/ci-test.sh`
   installs it as a normal user in Fedora 42, draws, uses finger gestures, pastes,
-  saves JPG / PNG / TIFF, opens a real X11 window and uninstalls. The installer
-  and results go to the draft release `v1.0`.
+  saves JPG / PNG / TIFF, draws with the Arabic pen, opens a real X11 window and
+  uninstalls. The installer and results go to the draft release `v1.0` (from
+  `main`) or to a draft release `test-<branch>` (from any other branch).
 
 Pen pressure on Wayland comes from `src/tablet.rs` (zwp_tablet_v2). On X11 the pen
 works as a mouse (no pressure).
@@ -96,6 +117,7 @@ works as a mouse (no pressure).
 | `src/main.rs` | window (winit), frame on screen (pixels → wgpu → Metal), events |
 | `src/app.rs` | the whole screen: layout, knob, bottom row, drawing, export |
 | `src/stroke.rs` | tools and the stroke engine (pencil grain, marker, brush…) |
+| `src/inkfx.rs` | the Arabic pen: nib sweep, inks, brush shader, 3D relief, presets |
 | `src/knob.rs` | the aluminium and felt knob, indicator dot, colour badge |
 | `src/colours.rs` | colour by words (ported from Nour Studio V6.0 Color Studio) |
 | `src/doc.rs` | sheet, paper, sizes, undo / redo |
@@ -120,7 +142,10 @@ Steps: `look:light|ps`, `tool:NAME`, `step:N`, `knob:DEG` (turn and hold),
 `redo`, `fit`, `zoom:F`, `save:PATH`, `shot:PATH`, `print`, `paste:PATH[@X,Y]`,
 `done`, `rtap:X,Y` (two-finger tap), `folder:DIR`, `close`, `arm:size|opacity|colour`,
 `zoomturn:DEG`, `newpaper`, `page:N`, `savenow`, `pen:down|move|erase:X,Y,P`, `pen:up`,
-`touch:ID:start|move|end:X,Y`.
+`touch:ID:start|move|end:X,Y`, and for the Arabic pen `preset:N|NAME`, `fx:KEY`,
+`nibw:PX`, `nibh:PX`, `angle:DEG`, `bump/light/shadow:0-1`, `twist:0-1`,
+`taperin/taperout:NIBS`, `splatter:0-1`, `rows:PX`, `smooth`, `smoothslide:DX`,
+`pointer`, `benchlive:N`, `arm:effect|preset|rotate|end|bump|light|shadow|lines`.
 Never point `folder:` at a real project folder in tests.
 
 `--test-window --quit-after 9` opens a real window on the Mac's built-in screen

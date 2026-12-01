@@ -27,6 +27,15 @@ pub struct Settings {
     pub fmt: String,
     pub dpi: u32,
     pub save_dir: Option<String>,
+    /// The Arabic pen's nib angle (degrees) and thickness (px).
+    pub qalam_angle: Option<f32>,
+    pub qalam_nib_h: Option<f32>,
+    /// The Arabic pen's ink effect (its key) and 3D relief.
+    pub qalam_fx: Option<String>,
+    pub qalam_relief: Option<crate::inkfx::Relief>,
+    pub qalam_shape: Option<crate::inkfx::Shape>,
+    /// The height of the rows ruled on the sheet (0 or none = no rows).
+    pub rows: Option<f32>,
 }
 
 impl Default for Settings {
@@ -41,6 +50,12 @@ impl Default for Settings {
             fmt: "png".into(),
             dpi: 300,
             save_dir: None,
+            qalam_angle: None,
+            qalam_nib_h: None,
+            qalam_fx: None,
+            qalam_relief: None,
+            qalam_shape: None,
+            rows: None,
         }
     }
 }

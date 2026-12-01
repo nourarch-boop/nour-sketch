@@ -65,7 +65,7 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                     let (x, y) = xy(p);
                     [x * sw, y * sh, 0.6]
                 }).collect();
-                app.doc.push(Stroke { tool: t, color: app.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts, pen: false, angle: app.qalam_angle });
+                app.doc.push(Stroke { tool: t, color: app.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts, pen: false, angle: app.qalam_angle, nib_h: app.qalam_nib_h, fx: app.qalam_fx, relief: app.qalam_relief, shape: app.qalam_shape });
             }
             "down" => {
                 let (x, y) = xy(arg);
@@ -130,6 +130,21 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                 app.pointer_up();
                 println!("bench {}x{} px: {:.1} ms per frame ({:.0} frames/s)", dw, dh, ms, 1000.0 / ms);
             }
+            "benchlive" => {
+                // benchlive:N — keep extending the stroke already being drawn (down/move
+                // steps before this), rendering a full frame after each step
+                let n: usize = arg.parse().unwrap_or(30);
+                let mut pm = Pixmap::new(dw, dh).ok_or("bad size")?;
+                app.render(&mut pm.as_mut());
+                let (x0, y0) = app.ptr_pos();
+                let t0 = std::time::Instant::now();
+                for i in 1..=n {
+                    app.pointer_move(x0 - i as f32 * 3.0, y0 + (i as f32 * 0.2).sin() * 6.0);
+                    app.render(&mut pm.as_mut());
+                }
+                let ms = t0.elapsed().as_secs_f32() * 1000.0 / n as f32;
+                println!("benchlive {}x{} px: {:.1} ms per frame ({:.0} frames/s)", dw, dh, ms, 1000.0 / ms);
+            }
             "pinch" => app.pinch(arg.parse().unwrap_or(0.0)),
             "ctrlwheel" => {
                 app.zoom_key = true;
@@ -183,6 +198,14 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                 "size" => 0,
                 "opacity" => 1,
                 "picture" => 2,
+                "effect" => 4,
+                "preset" => 8,
+                "rotate" => 9,
+                "end" => 10,
+                "lines" => 11,
+                "bump" => 5,
+                "light" => 6,
+                "shadow" => 7,
                 _ => 3,
             }),
             "touch" => {
@@ -239,6 +262,36 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                 app.export_to(Path::new(arg))?;
                 println!("{}", app.status);
             }
+            "pointer" => app.test_pointer = true,
+            "nibw" => app.sets[Tool::Qalam.index()].size = arg.parse().unwrap_or(18.0),
+            "nibh" => app.qalam_nib_h = arg.parse().unwrap_or(2.5),
+            "angle" => app.qalam_angle = arg.parse().unwrap_or(80.0),
+            "bump" => app.qalam_relief.bump = arg.parse().unwrap_or(0.0),
+            "light" => app.qalam_relief.light = arg.parse().unwrap_or(0.0),
+            "shadow" => app.qalam_relief.shadow = arg.parse().unwrap_or(0.0),
+            "lightfrom" => app.qalam_relief.light_from = arg.parse().unwrap_or(135.0),
+            "twist" => app.qalam_shape.twist = arg.parse().unwrap_or(0.0),
+            "taperin" => app.qalam_shape.taper_in = arg.parse().unwrap_or(0.0),
+            "taperout" => app.qalam_shape.taper_out = arg.parse().unwrap_or(0.0),
+            "splatter" => app.qalam_shape.splatter = arg.parse().unwrap_or(0.0),
+            "preset" => {
+                let i = arg.parse::<usize>().ok().or_else(|| crate::inkfx::PRESETS.iter().position(|p| p.name.eq_ignore_ascii_case(arg))).ok_or(format!("no preset {arg}"))?;
+                app.apply_preset(i);
+            }
+            "rows" => app.rows = arg.parse().unwrap_or(0.0),
+            "smoothslide" => {
+                // smoothslide:DX — press the Smooth button and slide DX points (0 = a plain press)
+                app.layout_pass();
+                let dx: f32 = arg.parse().unwrap_or(0.0);
+                let (x, y) = app.hit_centre(Hit::SmoothQalam).ok_or("no Smooth button")?;
+                app.pointer_down(x, y);
+                for i in 1..=12 {
+                    app.pointer_move(x + dx * i as f32 / 12.0, y);
+                }
+                app.pointer_up();
+            }
+            "fx" => app.qalam_fx = crate::inkfx::InkFx::from_key(arg).ok_or(format!("no effect {arg}"))?,
+            "smooth" => app.click(Hit::SmoothQalam),
             "shot" => {
                 app.finish_anims();
                 let mut pm = Pixmap::new(dw, dh).ok_or("bad size")?;
@@ -247,7 +300,13 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                 println!("shot {arg}");
             }
             "print" => println!(
-                "papers={} paper={} knob={:?} tool={} ink=#{:06X} size={} opacity={} strokes={} pictures={} placing={} unsaved={} quit={} next={} zoom={:.2} origin={:.0},{:.0} query='{}'",
+                "fx={} bump={:.2} light={:.2} shadow={:.2} nibh={} angle={} papers={} paper={} knob={:?} tool={} ink=#{:06X} size={} opacity={} strokes={} pictures={} placing={} unsaved={} quit={} next={} zoom={:.2} origin={:.0},{:.0} query='{}'",
+                app.qalam_fx.key(),
+                app.qalam_relief.bump,
+                app.qalam_relief.light,
+                app.qalam_relief.shadow,
+                app.qalam_nib_h,
+                app.qalam_angle,
                 app.doc.page_count(),
                 app.doc.cur + 1,
                 app.knob_mode,
