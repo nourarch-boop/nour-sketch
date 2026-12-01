@@ -1309,7 +1309,8 @@ impl App {
                 let s = self.sets[dt.index()];
                 let p = self.to_sheet(x, y);
                 let p0 = self.pen_pressure.map(|pr| pr.clamp(0.05, 1.0)).unwrap_or(0.6);
-                self.live = Some(Stroke { tool: dt, color: self.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts: vec![[p.0, p.1, p0]] });
+                let pen = self.pen_pressure.is_some();
+                self.live = Some(Stroke { tool: dt, color: self.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts: vec![[p.0, p.1, p0]], pen });
                 self.drag = Drag::Draw;
                 if dt == Tool::Eraser {
                     self.erase_tail();
@@ -2975,7 +2976,7 @@ impl App {
                     [ax + (bx - ax) * t - uy * wv, ay + (by - ay) * t + ux * wv, 0.6]
                 })
                 .collect();
-            Arc::new(Stroke { tool: Tool::Pencil, color: 0x3c4046, size, opacity: op, pts })
+            Arc::new(Stroke { tool: Tool::Pencil, color: 0x3c4046, size, opacity: op, pts, pen: false })
         };
         let (nx, nt, nb) = (0.34, 0.22, 0.80);
         out.push(line(0.03, 0.56, 0.66, 0.56, 0.0, 1.0, 0.4, &mut rnd));
@@ -3005,7 +3006,7 @@ impl App {
                 [(0.39 + 0.075 * r * a.cos()) * sw, (0.745 + 0.095 * r * a.sin()) * sh, 0.6]
             })
             .collect();
-        out.push(Arc::new(Stroke { tool: Tool::Marker, color: 0xe5252a, size: 7.0, opacity: 0.45, pts: lp }));
+        out.push(Arc::new(Stroke { tool: Tool::Marker, color: 0xe5252a, size: 7.0, opacity: 0.45, pts: lp, pen: false }));
         self.doc.set(out);
         self.after_change();
     }

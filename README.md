@@ -32,6 +32,11 @@ drawn by this app's own code. Saves JPG, PNG and TIFF at print resolution.
   proportions), Opacity in the bottom row, Remove, Done (or Enter / Esc). Lasso
   picks it up again later. Pictures go into exports and stay with the sheet.
 - **Lasso**: draw round strokes, drag them to move, Delete removes them.
+- **Pen**: on Linux (Wayland, e.g. KDE Plasma on an Asus ROG Flow Z13) and with a
+  Wacom on the Mac, pen pressure sets the width of every pen (pencil, fineliner,
+  marker, brush, charcoal, eraser); the eraser end of the pen erases. Mouse
+  strokes keep their usual look. Linux pen support came from the `Stylus-fix`
+  branch (Wayland `zwp_tablet_v2`, `src/tablet.rs`).
 - **Trackpad**: two-finger tap = undo, pinch = zoom, two-finger swipe = move the
   sheet. A one-finger drag that starts on the grey area moves the sheet; on the
   sheet it draws. Hand tool or Space + drag also moves it.
@@ -80,8 +85,8 @@ tap) and press the controls.
   saves JPG / PNG / TIFF, opens a real X11 window and uninstalls. The installer
   and results go to the draft release `v1.0`.
 
-Not covered yet on Linux: pen pressure (needs the Wayland tablet protocol), and
-a test on the real Flow Z13 (Wayland, its own touch and pen).
+Pen pressure on Wayland comes from `src/tablet.rs` (zwp_tablet_v2). On X11 the pen
+works as a mouse (no pressure).
 
 ## Code map
 
@@ -95,6 +100,7 @@ a test on the real Flow Z13 (Wayland, its own touch and pen).
 | `src/doc.rs` | sheet, paper, sizes, undo / redo |
 | `src/text.rs`, `icons.rs`, `draw.rs`, `theme.rs` | text, icons, shapes, the two looks |
 | `src/script.rs` | test mode (below) |
+| `src/tablet.rs` | Linux: the pen on Wayland (pressure, eraser end) |
 | `assets/AppIcon-1024.png` | the app icon, option C "Sketchbook" |
 | `examples/icon_options.rs` | draws the six icon options (`cargo run --release --example icon_options -- OUT_DIR`) |
 
@@ -111,7 +117,9 @@ Steps: `look:light|ps`, `tool:NAME`, `step:N`, `knob:DEG` (turn and hold),
 `opacity:±1`, `paper:NAME`, `sheet:a3|a4`, `portrait:yes|no`, `export`,
 `fmt:jpg|png|tiff`, `dpi:150|300`, `sample`, `stroke:TOOL:x,y x,y…`, `undo`,
 `redo`, `fit`, `zoom:F`, `save:PATH`, `shot:PATH`, `print`, `paste:PATH[@X,Y]`,
-`done`, `rtap:X,Y` (two-finger tap), `folder:DIR`, `close`.
+`done`, `rtap:X,Y` (two-finger tap), `folder:DIR`, `close`, `arm:size|opacity|colour`,
+`zoomturn:DEG`, `newpaper`, `page:N`, `savenow`, `pen:down|move|erase:X,Y,P`, `pen:up`,
+`touch:ID:start|move|end:X,Y`.
 Never point `folder:` at a real project folder in tests.
 
 `--test-window --quit-after 9` opens a real window on the Mac's built-in screen
@@ -119,7 +127,6 @@ only, without taking the keyboard. `cargo test` runs the unit tests.
 
 ## Not done yet
 
-- Pen pressure from a drawing tablet (the brush follows speed for now).
 - Touchscreen gestures (one finger pans, pen draws) for tablet versions.
 - Nobara and Windows builds (the code is written to build there).
 - Its own file format and layers (V1 keeps one sheet and saves pictures).

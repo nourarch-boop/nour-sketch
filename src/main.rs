@@ -105,6 +105,41 @@ fn is_builtin(m: &winit::monitor::MonitorHandle) -> bool {
     m.name().is_some_and(|n| n.to_lowercase().contains("built-in") || n.starts_with("eDP"))
 }
 
+/// The pen pressure of the mouse event macOS is delivering right now, when it comes
+/// from a drawing tablet such as a Wacom (winit does not pass it on). None for a mouse.
+#[cfg(target_os = "macos")]
+fn mac_pen_pressure() -> Option<f32> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return None;
+        }
+        let ev: *mut AnyObject = msg_send![app, currentEvent];
+        if ev.is_null() {
+            return None;
+        }
+        // left mouse down / up, mouse moved, left mouse dragged
+        let kind: usize = msg_send![ev, type];
+        if !matches!(kind, 1 | 2 | 5 | 6) {
+            return None;
+        }
+        // NSEventSubtypeTabletPoint
+        let sub: i16 = msg_send![ev, subtype];
+        if sub != 1 {
+            return None;
+        }
+        let p: f32 = msg_send![ev, pressure];
+        Some(p.clamp(0.0, 1.0))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mac_pen_pressure() -> Option<f32> {
+    None
+}
+
 struct Runner {
     opts: Opts,
     window: Option<Arc<Window>>,
@@ -332,7 +367,11 @@ impl ApplicationHandler for Runner {
             WindowEvent::CursorMoved { position, .. } => {
                 if !self.tablet_in_proximity() {
                     if let Some(app) = self.app.as_mut() {
-                        app.pointer_move(position.x as f32 / sf, position.y as f32 / sf);
+                        let (x, y) = (position.x as f32 / sf, position.y as f32 / sf);
+                        match mac_pen_pressure() {
+                            Some(p) => app.pen_move(x, y, Some(p)),
+                            None => app.pointer_move(x, y),
+                        }
                     }
                 }
             }
@@ -341,8 +380,11 @@ impl ApplicationHandler for Runner {
                     if let Some(app) = self.app.as_mut() {
                         let (x, y) = app.ptr;
                         match (button, state) {
-                            (MouseButton::Left | MouseButton::Other(0x14a), ElementState::Pressed) => app.pointer_down(x, y),
-                            (MouseButton::Left | MouseButton::Other(0x14a), ElementState::Released) => app.pointer_up(),
+                            (MouseButton::Left | MouseButton::Other(0x14a), ElementState::Pressed) => match mac_pen_pressure() {
+                                Some(p) => app.pen_down(x, y, Some(p), false),
+                                None => app.pointer_down(x, y),
+                            },
+                            (MouseButton::Left | MouseButton::Other(0x14a), ElementState::Released) => app.pen_up(),
                             (MouseButton::Right, ElementState::Pressed) => app.pointer_down_right(x, y),
                             _ => {}
                         }
@@ -417,6 +459,11 @@ impl ApplicationHandler for Runner {
         // Quit from the Dock: no question possible, but the sheet is always kept.
         if let Some(app) = self.app.as_mut() {
             app.flush_save();
+        }
+        // Let go of the Wayland pen connection while the display still exists.
+        #[cfg(target_os = "linux")]
+        {
+            self.tablet = None;
         }
     }
 

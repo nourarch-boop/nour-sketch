@@ -65,7 +65,7 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                     let (x, y) = xy(p);
                     [x * sw, y * sh, 0.6]
                 }).collect();
-                app.doc.push(Stroke { tool: t, color: app.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts });
+                app.doc.push(Stroke { tool: t, color: app.ink, size: s.size, opacity: s.opacity as f32 / 100.0, pts, pen: false });
             }
             "down" => {
                 let (x, y) = xy(arg);
@@ -138,6 +138,19 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                 app.paste_file(Path::new(path), at)?;
             }
             "done" => app.click(Hit::PicDone),
+            "pen" => {
+                // pen:down:X,Y,P  pen:move:X,Y,P  pen:up — a pen with pressure P (0..1)
+                let (what, rest) = arg.split_once(':').unwrap_or((arg, ""));
+                let v: Vec<f32> = rest.split(',').map(|n| n.trim().parse().unwrap_or(0.0)).collect();
+                let (x, y, pr) = (v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0), v.get(2).copied().unwrap_or(0.5));
+                app.layout_pass();
+                match what {
+                    "down" => app.pen_down(x, y, Some(pr), false),
+                    "erase" => app.pen_down(x, y, Some(pr), true),
+                    "move" => app.pen_move(x, y, Some(pr)),
+                    _ => app.pen_up(),
+                }
+            }
             "newpaper" => app.new_paper(),
             "page" => app.go_page(arg.parse::<usize>().unwrap_or(1).saturating_sub(1)),
             "savenow" => {

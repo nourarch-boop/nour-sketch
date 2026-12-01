@@ -118,6 +118,9 @@ pub struct Stroke {
     pub opacity: f32,
     /// x, y on the sheet and a pressure-like weight 0..1.
     pub pts: Vec<[f32; 3]>,
+    /// Drawn with a real pen: the weight is pen pressure, so every pen follows it.
+    #[serde(default)]
+    pub pen: bool,
 }
 
 impl Stroke {
@@ -230,6 +233,12 @@ fn resample(pts: &[[f32; 3]], off: (f32, f32), step: f32) -> Vec<[f32; 3]> {
 /// The brush as one filled shape: its width follows the weight and tapers at
 /// both ends, like a real brush. One shape means no beads where pieces overlap.
 fn brush_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32) -> Option<Path> {
+    weighted_shape(pts, off, size, 0.3, true)
+}
+
+/// A stroke as one filled shape whose width follows the weight (pen pressure):
+/// `lo` is the share of the full width at the lightest touch; `taper` narrows both ends.
+fn weighted_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32, lo: f32, taper_ends: bool) -> Option<Path> {
     let s = resample(pts, off, (size * 0.2).clamp(0.4, 2.5));
     let n = s.len();
     if n < 2 {
@@ -243,7 +252,10 @@ fn brush_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32) -> Option<Path> {
     let total = acc[n - 1].max(0.001);
     let taper = (size * 3.0).min(total * 0.35).max(0.001);
     let half = |i: usize| {
-        let base = size * (0.3 + 0.7 * s[i][2].clamp(0.0, 1.0));
+        let base = size * (lo + (1.0 - lo) * s[i][2].clamp(0.0, 1.0));
+        if !taper_ends {
+            return base / 2.0;
+        }
         let ends = (acc[i] / taper).min((total - acc[i]) / taper).clamp(0.0, 1.0);
         base * (0.25 + 0.75 * ends.sqrt()) / 2.0
     };
@@ -259,18 +271,32 @@ fn brush_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32) -> Option<Path> {
         left.push((s[i][0] + nx * hw, s[i][1] + ny * hw));
         right.push((s[i][0] - nx * hw, s[i][1] - ny * hw));
     }
+    // round tips drawn as part of one outline (separate circles would cancel out where they overlap)
+    let tangent = |a: [f32; 3], b: [f32; 3]| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = (dx * dx + dy * dy).sqrt().max(1e-4);
+        (dx / l, dy / l)
+    };
+    let cap = |c: [f32; 3], d: (f32, f32), h: f32, back: bool, pb: &mut PathBuilder| {
+        let nl = (-d.1, d.0);
+        let sgn = if back { -1.0 } else { 1.0 };
+        for k in 1..8 {
+            let t = std::f32::consts::PI * k as f32 / 8.0;
+            let (cs, sn) = (t.cos(), t.sin());
+            pb.line_to(c[0] + sgn * (nl.0 * h * cs + d.0 * h * sn), c[1] + sgn * (nl.1 * h * cs + d.1 * h * sn));
+        }
+    };
     let mut pb = PathBuilder::new();
     pb.move_to(left[0].0, left[0].1);
     for p in &left[1..] {
         pb.line_to(p.0, p.1);
     }
+    cap(s[n - 1], tangent(s[n - 2], s[n - 1]), half(n - 1).max(0.05), false, &mut pb);
     for p in right.iter().rev() {
         pb.line_to(p.0, p.1);
     }
+    cap(s[0], tangent(s[0], s[1]), half(0).max(0.05), true, &mut pb);
     pb.close();
-    // round tips
-    pb.push_circle(s[0][0], s[0][1], half(0).max(0.05));
-    pb.push_circle(s[n - 1][0], s[n - 1][1], half(n - 1).max(0.05));
     pb.finish()
 }
 
@@ -291,6 +317,48 @@ pub fn render(pm: &mut PixmapMut, s: &Stroke, tf: Transform, unit: f32, mask: Op
     let min_w = 1.0 / unit.max(1e-3);
     let w = s.size.max(min_w * 0.8);
     let round = SkStroke { width: w, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+    // Pen strokes: the width of every pen follows the pressure (one filled shape each).
+    if s.pen && matches!(s.tool, Tool::Pencil | Tool::Charcoal | Tool::Marker | Tool::Eraser | Tool::Fineliner) {
+        let lo = match s.tool {
+            Tool::Pencil => 0.3,
+            Tool::Charcoal => 0.35,
+            Tool::Fineliner => 0.55,
+            Tool::Marker => 0.6,
+            _ => 0.5,
+        };
+        let size = w.max(min_w * 1.2);
+        let Some(path) = weighted_shape(&s.pts, off, size, lo, false) else { return };
+        match s.tool {
+            Tool::Pencil | Tool::Charcoal => {
+                let ch = s.tool == Tool::Charcoal;
+                let g = grain.get(s.color, ch);
+                let mut paint = Paint::default();
+                paint.anti_alias = true;
+                paint.shader = Pattern::new(g.as_ref(), SpreadMode::Repeat, FilterQuality::Bilinear, s.opacity, Transform::from_scale(0.5, 0.5));
+                pm.fill_path(&path, &paint, FillRule::Winding, tf, mask);
+                if ch {
+                    if let Some(wide) = weighted_shape(&s.pts, off, size * 1.4, lo, false) {
+                        paint.shader = Pattern::new(g.as_ref(), SpreadMode::Repeat, FilterQuality::Bilinear, s.opacity * 0.45, Transform::from_scale(0.5, 0.5));
+                        pm.fill_path(&wide, &paint, FillRule::Winding, tf, mask);
+                    }
+                }
+            }
+            Tool::Marker => {
+                let mut paint = solid(color(s.color, s.opacity));
+                paint.blend_mode = BlendMode::Multiply;
+                pm.fill_path(&path, &paint, FillRule::Winding, tf, mask);
+            }
+            Tool::Eraser => {
+                let mut paint = solid(color(0, 1.0));
+                paint.blend_mode = BlendMode::DestinationOut;
+                pm.fill_path(&path, &paint, FillRule::Winding, tf, mask);
+            }
+            _ => {
+                pm.fill_path(&path, &solid(color(s.color, s.opacity)), FillRule::Winding, tf, mask);
+            }
+        }
+        return;
+    }
     match s.tool {
         Tool::Pencil | Tool::Charcoal => {
             let ch = s.tool == Tool::Charcoal;
