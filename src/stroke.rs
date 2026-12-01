@@ -419,6 +419,10 @@ fn bez_generate(d: &[V2], u: &[f32], t1: V2, t2: V2) -> [V2; 4] {
         al = seg / 3.0;
         ar = seg / 3.0;
     }
+    // a handle longer than the piece would make the curve loop; such a fit is wrong
+    // anyway and gets split by the caller
+    al = al.min(seg);
+    ar = ar.min(seg);
     [first, v_add(first, v_mul(t1, al)), v_add(last, v_mul(t2, ar)), last]
 }
 
@@ -496,8 +500,11 @@ fn fit_cubics(d: &[V2], t1: V2, t2: V2, tol: f32, depth: u32, out: &mut Vec<([V2
 /// waves go; the letter keeps its shape. Returns the path sampled about every unit,
 /// with the pen pressure carried over.
 pub fn fit_curves(pts: &[[f32; 3]], tol: f32, reach: f32) -> Vec<[f32; 3]> {
-    let mut p: Vec<[f32; 3]> = Vec::with_capacity(pts.len());
-    for q in pts {
+    // the stroke as it is drawn (the same curve through its points, densely), so a
+    // stroke with few, far-apart points (a fast flick) is fitted as it looks
+    let dense = resample(pts, (0.0, 0.0), (tol * 0.5).clamp(0.5, 2.0));
+    let mut p: Vec<[f32; 3]> = Vec::with_capacity(dense.len());
+    for q in &dense {
         if p.last().is_none_or(|l: &[f32; 3]| (q[0] - l[0]).abs() + (q[1] - l[1]).abs() > 1e-3) {
             p.push(*q);
         }
@@ -767,4 +774,34 @@ pub fn point_in_poly(x: f32, y: f32, poly: &[[f32; 2]]) -> bool {
         j = i;
     }
     inside
+}
+
+#[cfg(test)]
+mod fit_tests {
+    fn length(p: &[[f32; 3]]) -> f32 {
+        p.windows(2).map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt()).sum()
+    }
+
+    /// Smooth must keep a stroke where it was drawn: no loops, no running back,
+    /// close to the drawn curve, about as long (a four-point flick once looped).
+    #[test]
+    fn smoothing_keeps_the_stroke() {
+        let cases: Vec<Vec<[f32; 3]>> = vec![
+            vec![[168.0, 561.0, 0.6], [336.0, 617.0, 0.6], [505.0, 561.0, 0.6], [673.0, 673.0, 0.6]],
+            (0..200).map(|i| { let t = i as f32 / 199.0; [100.0 + 600.0 * t, 400.0 + 60.0 * (t * 9.0).sin() + ((i * 7919) % 13) as f32 * 0.15, 0.6] }).collect(),
+            vec![[0.0, 0.0, 0.6], [200.0, 0.0, 0.6], [200.0, 200.0, 0.6]],
+        ];
+        for (n, pts) in cases.iter().enumerate() {
+            for tol in [0.8f32, 3.0, 11.0] {
+                let drawn = super::resample(pts, (0.0, 0.0), 0.5);
+                let out = super::fit_curves(pts, tol, 4.0);
+                let (ld, lo) = (length(&drawn), length(&out));
+                assert!(lo <= ld * 1.02 + 1.0 && lo >= ld * 0.85, "case {n} tol {tol}: length {lo} vs drawn {ld}");
+                for q in &out {
+                    let d = drawn.iter().map(|p| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()).fold(f32::MAX, f32::min);
+                    assert!(d <= tol * 1.5 + 1.0, "case {n} tol {tol}: a point {d} away from the drawn stroke");
+                }
+            }
+        }
+    }
 }
