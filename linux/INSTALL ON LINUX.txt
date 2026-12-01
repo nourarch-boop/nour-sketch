@@ -20,12 +20,22 @@ Where things go
   Settings:  ~/.local/share/Nour Sketch
   Saves:     ~/Pictures/Nour Sketch, until you choose another folder
 
+Installing again over an earlier copy replaces it; your settings stay.
+
 On a touchscreen (e.g. Asus ROG Flow Z13)
-  pen draws · one finger moves the sheet · two fingers pinch to zoom
-  two-finger tap undoes · fingers turn the knobs and press the buttons
+  pen draws (with pressure, eraser end erases) · one finger moves the sheet
+  two fingers pinch to zoom · two-finger tap undoes
+  fingers and pen turn the knobs and press the buttons
+
+Arabic pen (on the Tool Knob after Brush)
+  WIDTH, HEIGHT and ANGLE on the left; PRESET, EFFECT, ROTATE, END and the 3D
+  BUMP, LIGHT, SHADOW in the bottom row (drag a mini knob, or press it and
+  turn the big left knob). Smooth under a fresh stroke: press, or press and
+  slide. LINES in the paper bar rules light grey rows on the paper.
 
 Shortcuts use Ctrl: Ctrl+Z undo, Ctrl+Shift+Z redo, Ctrl+V paste picture,
-Ctrl+S save, Ctrl+N clear sheet, Ctrl+0 fit, Ctrl+Q close.
+Ctrl+S save, Ctrl+N new paper, Ctrl+Backspace clear sheet, Ctrl+0 fit,
+Ctrl+Q close. With the Arabic pen: E next ink, D 3D on / off.
 
 Check the file (optional)
   sha256sum -c Nour-Sketch-V1.0-Linux-x86_64-Setup.run.sha256
