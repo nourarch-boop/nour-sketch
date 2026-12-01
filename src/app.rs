@@ -1447,28 +1447,17 @@ impl App {
         self.ptr = (x, y);
         match self.drag {
             Drag::Zoom { which, c, last, total, val } => {
-                let a = ang(x, y, c.0, c.1);
-                let mut d = a - last;
-                if d > 180.0 {
-                    d -= 360.0;
-                }
-                if d < -180.0 {
-                    d += 360.0;
-                }
-                // 0.25x rotation sensitivity for the three left knobs
-                let v = self.left_knob_turn(which, d * 0.25, val);
-                self.drag = Drag::Zoom { which, c, last: a, total: total + d, val: v };
+                // Dragging up rotates clockwise (+), dragging down rotates counter-clockwise (-)
+                let dy = py - y;
+                let d = dy * 0.5;
+                let v = self.left_knob_turn(which, d, val);
+                self.drag = Drag::Zoom { which, c, last, total: total + dy.abs(), val: v };
             }
             Drag::Knob { c, last, total } => {
-                let a = ang(x, y, c.0, c.1);
-                let mut d = a - last;
-                if d > 180.0 {
-                    d -= 360.0;
-                }
-                if d < -180.0 {
-                    d += 360.0;
-                }
-                self.drag = Drag::Knob { c, last: a, total: total + d };
+                // Dragging up rotates clockwise (+), dragging down rotates counter-clockwise (-)
+                let dy = py - y;
+                let d = dy * 0.8;
+                self.drag = Drag::Knob { c, last, total: total + dy.abs() };
                 self.knob_ang = (self.knob_ang + d).clamp(BASE - 14.0, BASE + STEP * 10.0 + 14.0);
                 self.dirty = true;
             }
