@@ -114,6 +114,22 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                 app.cmd = false;
             }
             "text" => app.text(arg),
+            "bench" => {
+                // bench:N — draw a stroke N steps long, rendering a full frame after each step
+                let n: usize = arg.parse().unwrap_or(60);
+                let mut pm = Pixmap::new(dw, dh).ok_or("bad size")?;
+                app.render(&mut pm.as_mut());
+                let (x0, y0) = (app.ox + 200.0, app.oy + 200.0);
+                app.pointer_down(x0, y0);
+                let t0 = std::time::Instant::now();
+                for i in 0..n {
+                    app.pointer_move(x0 + i as f32 * 4.0, y0 + (i as f32 * 0.3).sin() * 30.0);
+                    app.render(&mut pm.as_mut());
+                }
+                let ms = t0.elapsed().as_secs_f32() * 1000.0 / n as f32;
+                app.pointer_up();
+                println!("bench {}x{} px: {:.1} ms per frame ({:.0} frames/s)", dw, dh, ms, 1000.0 / ms);
+            }
             "pinch" => app.pinch(arg.parse().unwrap_or(0.0)),
             "ctrlwheel" => {
                 app.zoom_key = true;

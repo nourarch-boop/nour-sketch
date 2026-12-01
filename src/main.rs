@@ -7,6 +7,7 @@ mod colours;
 mod doc;
 mod draw;
 mod icons;
+mod inputlog;
 mod knob;
 mod script;
 mod store;
@@ -39,6 +40,7 @@ struct Opts {
     script: String,
     test_window: bool,
     quit_after: Option<f32>,
+    log_input: Option<String>,
 }
 
 fn parse_args() -> Opts {
@@ -51,6 +53,7 @@ fn parse_args() -> Opts {
         script: String::new(),
         test_window: false,
         quit_after: None,
+        log_input: None,
     };
     let mut i = 1;
     while i < args.len() {
@@ -76,6 +79,10 @@ fn parse_args() -> Opts {
                 i += 1;
             }
             "--test-window" => o.test_window = true,
+            "--log-input" => {
+                o.log_input = Some(next.clone());
+                i += 1;
+            }
             "--quit-after" => {
                 o.quit_after = next.parse().ok();
                 i += 1;
@@ -298,9 +305,15 @@ impl ApplicationHandler for Runner {
         // Metal on the Mac, Vulkan on Linux; OpenGL as a fallback where Vulkan is missing.
         let pixels = PixelsBuilder::new(size.width.max(1), size.height.max(1), surface)
             .wgpu_backend(pixels::wgpu::Backends::PRIMARY | pixels::wgpu::Backends::GL)
+            // show each frame as soon as it is ready (the system compositor prevents tearing):
+            // the pen line follows the pen more closely
+            .enable_vsync(false)
             .build()
             .expect("could not start the graphics (Metal / Vulkan / OpenGL)");
         let app = App::new(self.opts.data_dir.clone(), size.width as f32 / sf, size.height as f32 / sf, sf);
+        if let Some(path) = &self.opts.log_input {
+            inputlog::start(path);
+        }
         #[cfg(target_os = "linux")]
         {
             self.tablet = tablet::WaylandTablet::new(&window);
@@ -315,6 +328,9 @@ impl ApplicationHandler for Runner {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if inputlog::on() && !matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::RedrawRequested) {
+            inputlog::line(&format!("winit {:?}", event));
+        }
         let Some(win) = self.window.clone() else { return };
         let sf = win.scale_factor() as f32;
         match event {

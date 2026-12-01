@@ -1623,6 +1623,7 @@ version = "1.0.0"
 dependencies = [
  "ab_glyph",
  "arboard",
+ "block2 0.6.2",
  "chrono",
  "dirs",
  "image",

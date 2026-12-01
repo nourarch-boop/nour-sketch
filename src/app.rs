@@ -269,6 +269,46 @@ pub struct App {
     pub pen_seen: bool,
 }
 
+/// Lays a premultiplied layer `src` (same size as `dst`) over `dst` inside `rect`
+/// (device pixels), skipping empty pixels: much faster than a general blit for a
+/// mostly transparent full-window layer such as the ink.
+fn blend_over(dst: &mut PixmapMut, src: &Pixmap, rect: (i32, i32, i32, i32)) {
+    let (w, h) = (dst.width() as i32, dst.height() as i32);
+    if src.width() as i32 != w || src.height() as i32 != h {
+        return;
+    }
+    let (x0, y0, x1, y1) = (rect.0.clamp(0, w), rect.1.clamp(0, h), rect.2.clamp(0, w), rect.3.clamp(0, h));
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let sd = src.data();
+    let dd = dst.data_mut();
+    for y in y0..y1 {
+        let row = (y * w) as usize * 4;
+        let (a, b) = (row + x0 as usize * 4, row + x1 as usize * 4);
+        let s_row = &sd[a..b];
+        let d_row = &mut dd[a..b];
+        // eight pixels at a time can be skipped when they are all empty
+        let mut i = 0;
+        while i < s_row.len() {
+            if i + 32 <= s_row.len() && s_row[i..i + 32].iter().all(|v| *v == 0) {
+                i += 32;
+                continue;
+            }
+            let sa = s_row[i + 3] as u32;
+            if sa == 255 {
+                d_row[i..i + 4].copy_from_slice(&s_row[i..i + 4]);
+            } else if sa != 0 {
+                let inv = 255 - sa;
+                for c in 0..4 {
+                    d_row[i + c] = (s_row[i + c] as u32 + (d_row[i + c] as u32 * inv + 127) / 255).min(255) as u8;
+                }
+            }
+            i += 4;
+        }
+    }
+}
+
 /// Draws a picture into `rect` (sheet units) through the sheet transform `tf`.
 fn draw_picture(pm: &mut PixmapMut, p: &Picture, rect: (f32, f32, f32, f32), tf: Transform, mask: Option<&Mask>, quality: FilterQuality) {
     let (x, y, w, h) = rect;
@@ -2027,19 +2067,22 @@ impl App {
         // the sheet with a soft shadow
         let (sw, sh) = self.doc.wh();
         let (x0, y0, w0, h0) = (self.ox, self.oy, sw * self.zoom, sh * self.zoom);
+        // only the rim of the shadow shows, so only the rim is drawn (the paper covers the rest)
         for (grow, a) in [(14.0, 0.25), (7.0, 0.35), (2.5, 0.6)] {
-            fill_rrect(pm, s, x0 - grow / 2.0, y0 - grow / 2.0 + grow * 0.35, w0 + grow, h0 + grow, grow, color(0, p.shadow * a));
+            fill_ring(pm, s, (x0 - grow / 2.0, y0 - grow / 2.0 + grow * 0.35, w0 + grow, h0 + grow, grow), (x0, y0, w0, h0), color(0, p.shadow * a));
         }
         fill_rect(pm, s, x0, y0, w0, h0, color(self.doc.paper.rgb(), 1.0));
+        // the sheet's area on the device: pictures and ink only exist inside it
+        let sheet_px = ((x0 * s).floor() as i32, (y0 * s).floor() as i32, ((x0 + w0) * s).ceil() as i32, ((y0 + h0) * s).ceil() as i32);
         self.ensure_pics(dw, dh);
         if let Some(c) = &self.pic_cache {
-            pm.draw_pixmap(0, 0, c.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            blend_over(pm, c, sheet_px);
         }
         if self.doc.page_count() > 1 {
             self.draw_badge(pm, self.doc.cur + 1, self.ox * s, self.oy * s, self.zoom * s);
         }
         if let Some(c) = &self.ink_cache {
-            pm.draw_pixmap(0, 0, c.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            blend_over(pm, c, sheet_px);
         }
         if let Some(st) = &self.live {
             if st.tool != Tool::Eraser {

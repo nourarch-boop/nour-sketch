@@ -66,6 +66,21 @@ pub fn dashed_rrect(pm: &mut PixmapMut, s: f32, x: f32, y: f32, w: f32, h: f32, 
     }
 }
 
+/// Fills a rounded rectangle minus an inner rectangle (a shadow rim): only the rim
+/// is touched, which is far cheaper than filling the whole area.
+pub fn fill_ring(pm: &mut PixmapMut, s: f32, outer: (f32, f32, f32, f32, f32), inner: (f32, f32, f32, f32), c: Color) {
+    let (x, y, w, h, r) = outer;
+    let Some(o) = rrect_path(x, y, w, h, r) else { return };
+    let mut pb = PathBuilder::new();
+    pb.push_path(&o);
+    if let Some(i) = Rect::from_xywh(inner.0, inner.1, inner.2, inner.3) {
+        pb.push_rect(i);
+    }
+    if let Some(path) = pb.finish() {
+        pm.fill_path(&path, &solid(c), FillRule::EvenOdd, sc(s), None);
+    }
+}
+
 pub fn grad_rrect(pm: &mut PixmapMut, s: f32, x: f32, y: f32, w: f32, h: f32, r: f32, top: Color, bottom: Color) {
     if let Some(p) = rrect_path(x, y, w, h, r) {
         let mut paint = Paint::default();
