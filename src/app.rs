@@ -1449,8 +1449,8 @@ impl App {
                 if d < -180.0 {
                     d += 360.0;
                 }
-                // 270° of turn covers the whole scale (zoom 10–800 %, size, opacity, the colour ring)
-                let v = self.left_knob_turn(which, d, val);
+                // 0.5x rotation sensitivity for the three left knobs
+                let v = self.left_knob_turn(which, d * 0.5, val);
                 self.drag = Drag::Zoom { which, c, last: a, total: total + d, val: v };
             }
             Drag::Knob { c, last, total } => {
