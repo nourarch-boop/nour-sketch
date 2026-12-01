@@ -20,6 +20,7 @@ pub enum Tool {
     Eraser,
     Fineliner,
     Brush,
+    Qalam,
     Charcoal,
     Line,
     Shape,
@@ -30,12 +31,13 @@ pub enum Tool {
 
 impl Tool {
     /// Dial order: from 7 o'clock, up the left and over the top to Colour at 2 o'clock.
-    pub const ALL: [Tool; 11] = [
+    pub const ALL: [Tool; 12] = [
         Tool::Pencil,
         Tool::Marker,
         Tool::Eraser,
         Tool::Fineliner,
         Tool::Brush,
+        Tool::Qalam,
         Tool::Charcoal,
         Tool::Line,
         Tool::Shape,
@@ -55,6 +57,7 @@ impl Tool {
             Tool::Eraser => "Eraser",
             Tool::Fineliner => "Fineliner",
             Tool::Brush => "Brush",
+            Tool::Qalam => "Qalam",
             Tool::Charcoal => "Charcoal",
             Tool::Line => "Line",
             Tool::Shape => "Shape",
@@ -71,6 +74,7 @@ impl Tool {
             Tool::Eraser => "eraser",
             Tool::Fineliner => "fineliner",
             Tool::Brush => "brush",
+            Tool::Qalam => "qalam",
             Tool::Charcoal => "charcoal",
             Tool::Line => "line",
             Tool::Shape => "shape",
@@ -97,6 +101,7 @@ impl Tool {
             Tool::Eraser => (20.0, 100),
             Tool::Fineliner => (1.0, 100),
             Tool::Brush => (10.0, 100),
+            Tool::Qalam => (18.0, 100),
             Tool::Charcoal => (12.0, 75),
             Tool::Line => (1.5, 100),
             Tool::Shape => (1.5, 100),
@@ -300,6 +305,71 @@ fn weighted_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32, lo: f32, taper_e
     pb.finish()
 }
 
+/// Arabic calligraphy chisel-nib (Qalam) stroke: a flat angled nib (~70°) swept
+/// along the smoothed curve for crisp thick/thin transitions and angled ends.
+fn qalam_shape(pts: &[[f32; 3]], off: (f32, f32), size: f32, pen: bool) -> Option<Path> {
+    let s = resample(pts, off, (size * 0.18).clamp(0.4, 2.0));
+    let n = s.len();
+    if n == 0 {
+        return None;
+    }
+    const NX: f32 = 0.34;
+    const NY: f32 = 0.94;
+    const TX: f32 = 0.94;
+    const TY: f32 = -0.34;
+    let push_quad = |pb: &mut PathBuilder, q: [(f32, f32); 4]| {
+        let cross = (q[1].0 - q[0].0) * (q[2].1 - q[0].1) - (q[1].1 - q[0].1) * (q[2].0 - q[0].0);
+        pb.move_to(q[0].0, q[0].1);
+        if cross >= 0.0 {
+            pb.line_to(q[1].0, q[1].1);
+            pb.line_to(q[2].0, q[2].1);
+            pb.line_to(q[3].0, q[3].1);
+        } else {
+            pb.line_to(q[3].0, q[3].1);
+            pb.line_to(q[2].0, q[2].1);
+            pb.line_to(q[1].0, q[1].1);
+        }
+        pb.close();
+    };
+    let nib_at = |p: [f32; 3]| {
+        let w_scale = if pen { 0.75 + 0.25 * p[2].clamp(0.0, 1.0) } else { 1.0 };
+        let hw = size * 0.5 * w_scale;
+        let ht = (hw * 0.14).max(0.45);
+        (hw, ht)
+    };
+    let mut pb = PathBuilder::new();
+    for p in &s {
+        let (hw, ht) = nib_at(*p);
+        let (nx, ny) = (NX * hw, NY * hw);
+        let (tx, ty) = (TX * ht, TY * ht);
+        push_quad(
+            &mut pb,
+            [
+                (p[0] - nx - tx, p[1] - ny - ty),
+                (p[0] + nx - tx, p[1] + ny - ty),
+                (p[0] + nx + tx, p[1] + ny + ty),
+                (p[0] - nx + tx, p[1] - ny + ty),
+            ],
+        );
+    }
+    for i in 0..n.saturating_sub(1) {
+        let a = s[i];
+        let b = s[i + 1];
+        let (hwa, _) = nib_at(a);
+        let (hwb, _) = nib_at(b);
+        push_quad(
+            &mut pb,
+            [
+                (a[0] - NX * hwa, a[1] - NY * hwa),
+                (a[0] + NX * hwa, a[1] + NY * hwa),
+                (b[0] + NX * hwb, b[1] + NY * hwb),
+                (b[0] - NX * hwb, b[1] - NY * hwb),
+            ],
+        );
+    }
+    pb.finish()
+}
+
 fn segment(a: [f32; 3], b: [f32; 3], off: (f32, f32)) -> Option<Path> {
     let mut pb = PathBuilder::new();
     pb.move_to(a[0] + off.0, a[1] + off.1);
@@ -389,6 +459,11 @@ pub fn render(pm: &mut PixmapMut, s: &Stroke, tf: Transform, unit: f32, mask: Op
         }
         Tool::Brush => {
             if let Some(path) = brush_shape(&s.pts, off, w.max(min_w * 1.2)) {
+                pm.fill_path(&path, &solid(color(s.color, s.opacity)), FillRule::Winding, tf, mask);
+            }
+        }
+        Tool::Qalam => {
+            if let Some(path) = qalam_shape(&s.pts, off, w.max(min_w * 1.2), s.pen) {
                 pm.fill_path(&path, &solid(color(s.color, s.opacity)), FillRule::Winding, tf, mask);
             }
         }

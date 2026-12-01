@@ -27,7 +27,7 @@ pub const SR: f32 = 21.0; // satellite radius
 pub const KCOL: f32 = 300.0; // room kept on the right for the knob
 const ZMIN: f32 = 0.1;
 const ZMAX: f32 = 8.0;
-const BASE: f32 = 212.0; // first satellite, about 7 o'clock
+const BASE: f32 = 204.0; // first satellite, about 7 o'clock
 const STEP: f32 = 20.0; // one click per tool
 pub const FMTS: [&str; 3] = ["jpg", "png", "tiff"];
 const SEL_BLUE: u32 = 0x378ef0;
@@ -221,7 +221,7 @@ pub struct App {
     pub doc: Doc,
     pub ink: u32,
     pub ink_name: String,
-    pub sets: [ToolSet; 11],
+    pub sets: [ToolSet; 12],
     pub tool_idx: usize,
     pub last_draw: usize,
     pub knob_ang: f32,
@@ -653,7 +653,7 @@ impl App {
     }
 
     fn near(&self) -> usize {
-        (((self.knob_ang - BASE) / STEP).round() as i32).clamp(0, 10) as usize
+        (((self.knob_ang - BASE) / STEP).round() as i32).clamp(0, 11) as usize
     }
 
     /// Typing goes to the colour search while the Colour setting is armed.
@@ -784,7 +784,7 @@ impl App {
 
     /// Picks tool `i`; the knob turns there with a small detent overshoot.
     pub fn select(&mut self, i: usize) {
-        let i = i.min(10);
+        let i = i.min(11);
         self.tool_idx = i;
         let t = Tool::ALL[i];
         if t.draws() {
@@ -808,7 +808,7 @@ impl App {
     }
 
     pub fn step(&mut self, d: i32) {
-        let i = (self.tool_idx as i32 + d).clamp(0, 10) as usize;
+        let i = (self.tool_idx as i32 + d).clamp(0, 11) as usize;
         self.select(i);
     }
 
@@ -1458,7 +1458,7 @@ impl App {
                 let dy = py - y;
                 let d = dy * 0.8;
                 self.drag = Drag::Knob { c, last, total: total + dy.abs() };
-                self.knob_ang = (self.knob_ang + d).clamp(BASE - 14.0, BASE + STEP * 10.0 + 14.0);
+                self.knob_ang = (self.knob_ang + d).clamp(BASE - 14.0, BASE + STEP * 11.0 + 14.0);
                 self.dirty = true;
             }
             Drag::Pan => {
