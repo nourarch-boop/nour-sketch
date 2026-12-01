@@ -69,19 +69,21 @@ pub struct ToolSet {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LeftKnob {
+    Opacity,
     Size,
     Colour,
     Zoom,
 }
 
 impl LeftKnob {
-    const ALL: [LeftKnob; 3] = [LeftKnob::Size, LeftKnob::Colour, LeftKnob::Zoom];
+    const ALL: [LeftKnob; 4] = [LeftKnob::Opacity, LeftKnob::Size, LeftKnob::Colour, LeftKnob::Zoom];
 
     fn idx(self) -> usize {
         match self {
-            LeftKnob::Size => 0,
-            LeftKnob::Colour => 1,
-            LeftKnob::Zoom => 2,
+            LeftKnob::Opacity => 0,
+            LeftKnob::Size => 1,
+            LeftKnob::Colour => 2,
+            LeftKnob::Zoom => 3,
         }
     }
 }
@@ -250,7 +252,7 @@ pub struct App {
     cache_key: Option<CacheKey>,
     mask: Option<Mask>,
     knob_img: Option<(Pixmap, f32)>,
-    zoom_img: [Option<(Pixmap, f32, f32)>; 3],
+    zoom_img: [Option<(Pixmap, f32, f32)>; 4],
     /// Zoom knob on the left: 0 = none, 1 = twin (same size as the Tool Knob), 2 = small.
     pub zoom_style: u8,
     pub knob_mode: KnobMode,
@@ -526,7 +528,7 @@ impl App {
             cache_key: None,
             mask: None,
             knob_img: None,
-            zoom_img: [None, None, None],
+            zoom_img: [None, None, None, None],
             zoom_style: 1,
             knob_mode: KnobMode::Zoom,
             recent: vec![],
@@ -568,20 +570,23 @@ impl App {
         ((self.w - 150.0).round(), (self.h - SH - 152.0).round())
     }
 
-    /// Centre, radius and left column width for one of the three stacked left knobs
-    /// (Size on top, Colour in the middle, Zoom at the bottom).
+    /// Centre, radius and left column width for one of the four stacked left knobs
+    /// (Opacity at top, Size, Colour, and Zoom at the bottom).
     fn left_knob_geom(&self, which: LeftKnob) -> Option<((f32, f32), f32, f32)> {
-        let (cx, r_zoom, col, bottom_pad, dy_color, dy_size, r_color, r_size) = match self.zoom_style {
-            1 => (150.0, KR, 290.0, 152.0, 196.0, 166.0, 56.0, 44.0),
-            2 => (112.0, 50.0, 214.0, 118.0, 136.0, 114.0, 40.0, 32.0),
+        let (cx, r_zoom, col, bottom_pad, dy_color, dy_size, dy_opacity, r_color, r_size, r_opacity) = match self.zoom_style {
+            1 => (150.0, KR, 290.0, 152.0, 196.0, 166.0, 138.0, 56.0, 44.0, 44.0),
+            2 => (112.0, 50.0, 214.0, 118.0, 136.0, 114.0, 96.0, 40.0, 32.0, 32.0),
             _ => return None,
         };
         let cy_zoom = (self.h - SH - bottom_pad).round();
-        let avail = (cy_zoom - (TB + r_size + 26.0)).max(80.0);
-        let scale = if dy_color + dy_size > avail { avail / (dy_color + dy_size) } else { 1.0 };
+        let avail = (cy_zoom - (TB + r_opacity + 26.0)).max(120.0);
+        let total_dy = dy_color + dy_size + dy_opacity;
+        let scale = if total_dy > avail { avail / total_dy } else { 1.0 };
         let cy_color = (cy_zoom - dy_color * scale).round();
         let cy_size = (cy_color - dy_size * scale).round();
+        let cy_opacity = (cy_size - dy_opacity * scale).round();
         match which {
+            LeftKnob::Opacity => Some(((cx, cy_opacity), r_opacity, col)),
             LeftKnob::Size => Some(((cx, cy_size), r_size, col)),
             LeftKnob::Colour => Some(((cx, cy_color), r_color, col)),
             LeftKnob::Zoom => Some(((cx, cy_zoom), r_zoom, col)),
@@ -692,6 +697,7 @@ impl App {
 
     fn left_knob_mode(&self, which: LeftKnob) -> KnobMode {
         match which {
+            LeftKnob::Opacity => KnobMode::Opacity,
             LeftKnob::Size => KnobMode::Size,
             LeftKnob::Colour => KnobMode::Colour,
             LeftKnob::Zoom => self.knob_mode,
@@ -1680,6 +1686,7 @@ impl App {
                         self.wheel_acc = 0.0;
                         let d = if up { 1 } else { -1 };
                         match which {
+                            LeftKnob::Opacity => self.adjust(1, d),
                             LeftKnob::Size => self.adjust(0, d),
                             LeftKnob::Colour => self.adjust(3, d),
                             LeftKnob::Zoom => match self.armed_k() {
