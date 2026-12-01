@@ -1126,7 +1126,7 @@ impl App {
 
     fn commit(&mut self, mut st: Stroke) {
         if st.tool == Tool::Qalam {
-            stroke::smooth_points(&mut st.pts, 1.8, 2);
+            stroke::smooth_points(&mut st.pts, 0.9, 1);
         }
         let fast = self.cache_valid();
         if fast && st.tool != Tool::Eraser {
