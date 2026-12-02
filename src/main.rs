@@ -484,6 +484,7 @@ impl ApplicationHandler for Runner {
                 }
             }
             WindowEvent::Touch(t) => {
+                let pen_hovering = self.tablet_in_proximity();
                 if let Some(app) = self.app.as_mut() {
                     let phase = match t.phase {
                         winit::event::TouchPhase::Started => TouchPhase::Start,
@@ -491,6 +492,10 @@ impl ApplicationHandler for Runner {
                         winit::event::TouchPhase::Ended => TouchPhase::End,
                         winit::event::TouchPhase::Cancelled => TouchPhase::Cancel,
                     };
+                    // the pen is hovering over the screen: a touch now is the writing hand
+                    if pen_hovering && phase == TouchPhase::Start {
+                        app.note_pen_near();
+                    }
                     app.touch(t.id, phase, t.location.x as f32 / sf, t.location.y as f32 / sf);
                 }
             }

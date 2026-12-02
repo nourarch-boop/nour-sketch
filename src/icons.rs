@@ -25,6 +25,8 @@ const ICONS: &[(&str, Parts)] = &[
     ("share", &[("M12 15L12 3.5", false), ("M7.5 8L12 3.5L16.5 8", false), ("M5 12.5L5 20L19 20L19 12.5", false)]),
     ("undo", &[("M9 14L4 9L9 4", false), ("M4 9L14.5 9A5.5 5.5 0 0 1 14.5 20L11 20", false)]),
     ("redo", &[("M15 14L20 9L15 4", false), ("M20 9L9.5 9A5.5 5.5 0 0 0 9.5 20L13 20", false)]),
+    // a push pin: its head, collar and point
+    ("pin", &[("M9 3.5L15 3.5L14 9.5L17.5 13L17.5 14.5L6.5 14.5L6.5 13L10 9.5Z", false), ("M12 14.5L12 21", false)]),
     ("newsheet", &[("M6 3L14 3L18 7L18 21L6 21Z", false), ("M14 3L14 7L18 7", false), ("M9.5 14L14.5 14", false), ("M12 11.5L12 16.5", false)]),
 ];
 

@@ -34,6 +34,12 @@ drawn by this app's own code. Saves JPG, PNG and TIFF at print resolution.
   engine is `src/inkfx.rs`.
 - **LINES** (in the paper bar): light grey rows ruled across the paper, with a row
   height (Off – 200 px); a writing guide on screen, not exported.
+- **Resting your hand**: while the pen is near the screen (hovering or writing,
+  and 0.8 s after) touches are taken for the hand and ignored, also on the
+  buttons; a touch that landed just before the pen has its move taken back, and
+  a touch the system cancels as a palm puts the sheet back. **Pin** (paper bar)
+  keeps the paper still for good: fingers never slide it, a pinch zooms on the
+  spot.
 - **Colour** (satellite or INK button): type a word (sky, concrete, sunset,
   brick…) or a code (#2470E8) in the search field; the colours round the left
   knob change. Drawing while Colour is chosen uses the last pen.

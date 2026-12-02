@@ -26,6 +26,10 @@ On a touchscreen (e.g. Asus ROG Flow Z13)
   pen draws (with pressure, eraser end erases) · one finger moves the sheet
   two fingers pinch to zoom · two-finger tap undoes
   fingers and pen turn the knobs and press the buttons
+  your hand can rest on the screen while you write: while the pen is near,
+  touches are ignored (lift the pen away to pinch or move the sheet)
+  Pin (in the paper bar) keeps the paper still under the hand for good;
+  pinching still zooms, and the left knob zooms with the pen
 
 Arabic pen (on the Tool Knob after Brush)
   WIDTH, HEIGHT and ANGLE on the left; PRESET, EFFECT, ROTATE, END and the 3D

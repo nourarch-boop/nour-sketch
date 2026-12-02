@@ -290,6 +290,8 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
                 }
                 app.pointer_up();
             }
+            "pin" => app.pinned = matches!(arg, "on" | "yes" | "true" | "1"),
+            "wait" => std::thread::sleep(std::time::Duration::from_millis(arg.parse().unwrap_or(100))),
             "fx" => app.qalam_fx = crate::inkfx::InkFx::from_key(arg).ok_or(format!("no effect {arg}"))?,
             "smooth" => app.click(Hit::SmoothQalam),
             "shot" => {

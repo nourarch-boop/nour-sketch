@@ -36,6 +36,8 @@ pub struct Settings {
     pub qalam_shape: Option<crate::inkfx::Shape>,
     /// The height of the rows ruled on the sheet (0 or none = no rows).
     pub rows: Option<f32>,
+    /// The paper is pinned (touches do not slide it).
+    pub pinned: Option<bool>,
 }
 
 impl Default for Settings {
@@ -56,6 +58,7 @@ impl Default for Settings {
             qalam_relief: None,
             qalam_shape: None,
             rows: None,
+            pinned: None,
         }
     }
 }

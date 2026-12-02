@@ -68,6 +68,8 @@ pub enum Hit {
     SmoothQalam,
     Page(usize),
     NewPaper,
+    /// Pin the paper: fingers can no longer slide it (pinch still zooms).
+    Pin,
     Folder,
     DlgSave,
     DlgDiscard,
@@ -208,6 +210,11 @@ struct Touches {
     travel: f32,
     max: usize,
     was_ui: bool,
+    /// Touches taken for a resting hand (the pen was near): ignored until they lift.
+    ignored: Vec<u64>,
+    /// Where the sheet was when the current touch gesture began (ox, oy, zoom), so a
+    /// palm's move can be taken back.
+    view0: Option<(f32, f32, f32)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -324,6 +331,11 @@ pub struct App {
     /// being shown while sliding (0 … 1).
     smooth_orig: Option<Vec<[f32; 3]>>,
     smooth_strength: Option<f32>,
+    /// The paper is pinned: touches never slide it; a pinch zooms on the spot.
+    pub pinned: bool,
+    /// When the pen was last near the screen (hovering or drawing): touches within
+    /// PALM_GRACE of it are a resting hand, not a finger.
+    pen_last: Option<Instant>,
     /// The height of the light grey rows ruled on the sheet (sheet px; 0 = none).
     pub rows: f32,
     /// The mini knobs' puck, drawn once per size and scale: (pixmap, scale, radius).
@@ -577,6 +589,10 @@ fn smooth_tol(size: f32, st: f32) -> f32 {
     (size * 0.38 * st * st).max(0.05)
 }
 
+/// How long after the pen was last near the screen a touch still counts as the hand
+/// resting while writing (palm rejection).
+const PALM_GRACE: f32 = 0.8;
+
 /// The tallest row the LINES setting goes to (sheet px).
 const ROWS_MAX: f32 = 200.0;
 
@@ -674,6 +690,8 @@ impl App {
             smooth_orig: None,
             smooth_strength: None,
             rows: st.rows.unwrap_or(0.0).clamp(0.0, ROWS_MAX),
+            pinned: st.pinned.unwrap_or(false),
+            pen_last: None,
             preset_previews: None,
             last_preset: 0,
             zoom_style: 1,
@@ -691,7 +709,7 @@ impl App {
             request: None,
             test: false,
             test_pointer: false,
-            tch: Touches { pts: vec![], mode: TouchMode::None, t0: None, travel: 0.0, max: 0, was_ui: false },
+            tch: Touches { pts: vec![], mode: TouchMode::None, t0: None, travel: 0.0, max: 0, was_ui: false, ignored: vec![], view0: None },
             placing: None,
             pic_live: None,
             sel_pics: vec![],
@@ -1593,6 +1611,15 @@ impl App {
             }
             Hit::Page(i) => self.go_page(i),
             Hit::NewPaper => self.new_paper(),
+            Hit::Pin => {
+                self.pinned = !self.pinned;
+                self.status = if self.pinned {
+                    "Paper pinned: the hand and fingers no longer slide it; pinch still zooms.".into()
+                } else {
+                    "Paper unpinned: one finger moves it again.".into()
+                };
+                self.save_settings();
+            }
             Hit::PicRemove => {
                 if let Some(id) = self.placing.take() {
                     let pics = self.doc.pictures.iter().filter(|p| p.id != id).cloned().collect();
@@ -1807,6 +1834,21 @@ impl App {
     }
 
     fn note_pen(&mut self) {
+        self.pen_last = Some(Instant::now());
+        // a hand that touched down just before the pen: take its move back and ignore it
+        if !self.tch.pts.is_empty() && !matches!(self.tch.mode, TouchMode::Ui(_)) {
+            if let Some((ox, oy, z)) = self.tch.view0.take() {
+                self.ox = ox;
+                self.oy = oy;
+                self.zoom = z;
+            }
+            let ids: Vec<u64> = self.tch.pts.iter().map(|p| p.0).collect();
+            self.tch.ignored.extend(ids);
+            self.tch.pts.clear();
+            self.tch.mode = TouchMode::None;
+            self.tch.max = 0;
+            self.dirty = true;
+        }
         if !self.pen_seen {
             self.pen_seen = true;
             self.status = "Pen found: the pen draws, one finger or the mouse moves the sheet.".into();
@@ -1819,7 +1861,18 @@ impl App {
         self.pen_seen && self.pen_pressure.is_none()
     }
 
+    /// The pen is hovering near the screen (the tablet says so): counts as the pen in use.
+    pub fn note_pen_near(&mut self) {
+        self.pen_last = Some(Instant::now());
+    }
+
+    /// The pen is near the screen now or was a moment ago: a touch is the hand resting.
+    pub fn pen_near(&self) -> bool {
+        self.pen_last.is_some_and(|t| t.elapsed().as_secs_f32() < PALM_GRACE)
+    }
+
     pub fn pen_up(&mut self) {
+        self.pen_last = Some(Instant::now());
         self.pointer_up();
         self.pen_pressure = None;
         self.pen_eraser = false;
@@ -2399,8 +2452,23 @@ impl App {
 
     pub fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32) {
         self.dirty = true;
+        // a touch taken for the resting hand stays ignored until it lifts
+        if self.tch.ignored.contains(&id) {
+            if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                self.tch.ignored.retain(|i| *i != id);
+            }
+            return;
+        }
+        // palm rejection: while the pen is near, a new touch is the hand, not a finger
+        if phase == TouchPhase::Start && self.pen_near() {
+            self.tch.ignored.push(id);
+            return;
+        }
         match phase {
             TouchPhase::Start => {
+                if self.tch.pts.is_empty() {
+                    self.tch.view0 = Some((self.ox, self.oy, self.zoom));
+                }
                 self.tch.pts.retain(|p| p.0 != id);
                 self.tch.pts.push((id, x, y));
                 if self.tch.pts.len() == 1 {
@@ -2434,17 +2502,21 @@ impl App {
                 match self.tch.mode {
                     TouchMode::Ui(uid) if uid == id => self.pointer_move(x, y),
                     TouchMode::Pan => {
-                        self.ox += x - px;
-                        self.oy += y - py;
-                        self.fitted = false;
+                        if !self.pinned {
+                            self.ox += x - px;
+                            self.oy += y - py;
+                            self.fitted = false;
+                        }
                     }
                     TouchMode::Pinch { d0, z0, m0, o0 } if self.tch.pts.len() >= 2 => {
                         let (a, b) = (self.tch.pts[0], self.tch.pts[1]);
                         let d = dist(a.1, a.2, b.1, b.2).max(1.0);
                         let m = ((a.1 + b.1) / 2.0, (a.2 + b.2) / 2.0);
                         let nz = (z0 * d / d0).clamp(ZMIN, ZMAX);
-                        // the point of the sheet that was between the fingers stays between them
+                        // the point of the sheet that was between the fingers stays between
+                        // them; pinned, it stays where the pinch began (zoom only, no slide)
                         let (sx, sy) = ((m0.0 - o0.0) / z0, (m0.1 - o0.1) / z0);
+                        let m = if self.pinned { m0 } else { m };
                         self.zoom = nz;
                         self.ox = m.0 - sx * nz;
                         self.oy = m.1 - sy * nz;
@@ -2454,6 +2526,14 @@ impl App {
                 }
             }
             TouchPhase::End | TouchPhase::Cancel => {
+                // the system took this touch for a palm: put the sheet back where it was
+                if phase == TouchPhase::Cancel && !matches!(self.tch.mode, TouchMode::Ui(_)) {
+                    if let Some((ox, oy, z)) = self.tch.view0 {
+                        self.ox = ox;
+                        self.oy = oy;
+                        self.zoom = z;
+                    }
+                }
                 self.tch.pts.retain(|p| p.0 != id);
                 if let TouchMode::Ui(uid) = self.tch.mode {
                     if uid == id {
@@ -3029,6 +3109,7 @@ impl App {
             Some(Hit::Redo) => Some(key("Redo  ⇧⌘Z", "Redo  Ctrl+Shift+Z")),
             Some(Hit::NewSheet) => Some(key("Clears this paper  ⌘⌫ · ⌘Z brings it back", "Clears this paper  Ctrl+Backspace · Ctrl+Z brings it back")),
             Some(Hit::NewPaper) => Some(key("A fresh paper; the others are kept  ⌘N", "A fresh paper; the others are kept  Ctrl+N")),
+            Some(Hit::Pin) => Some("Keeps the paper still under your hand; pinch still zooms"),
             Some(Hit::Export) => Some(key("Export and save  ⌘S", "Export and save  Ctrl+S")),
             _ => None,
         };
@@ -3205,7 +3286,8 @@ impl App {
         // the rows ruled on the paper (LINES) sit at the bar's end
         let rt = rows_text(self.rows);
         let lines_w = 2.0 * 15.0 + 14.0 + self.fonts.measure("LINES", 9.5, Weight::Bold, 0.14).max(self.fonts.measure(&rt, 12.5, Weight::Regular, 0.0)) + 8.0;
-        let w = 14.0 + lw + 12.0 + n as f32 * 34.0 + 6.0 + bw + 8.0 + lines_w + 4.0;
+        let pin_w = 32.0 + self.fonts.measure("Pin", 12.5, Weight::Regular, 0.0) + 14.0;
+        let w = 14.0 + lw + 12.0 + n as f32 * 34.0 + 6.0 + bw + 8.0 + lines_w + 4.0 + pin_w + 8.0;
         fill_rrect(pm, s, x0 - 1.0, y + 2.0, w + 2.0, h + 1.0, 14.0, color(0, p.shadow * 0.6));
         fill_rrect(pm, s, x0, y, w, h, 14.0, color(p.panel, 1.0));
         stroke_rrect(pm, s, x0 + 0.5, y + 0.5, w - 1.0, h - 1.0, 14.0, color(p.border, 1.0), 1.0);
@@ -3235,8 +3317,18 @@ impl App {
         self.hits.push((x, cy - 15.0, bw, 30.0, Hit::NewPaper));
         let tight = self.strip_tight;
         self.strip_tight = 1;
-        self.kctl(pm, p, x + bw + 6.0, cy, "LINES", &rt, 11, Face::Dot);
+        let lx = x + bw + 6.0;
+        let lw2 = self.kctl(pm, p, lx, cy, "LINES", &rt, 11, Face::Dot);
         self.strip_tight = tight;
+        // PIN: the paper stays put under the hand (filled while on)
+        let px = lx + lw2 + 4.0;
+        let on = self.pinned;
+        let hov = self.hover == Some(Hit::Pin);
+        fill_rrect(pm, s, px, cy - 15.0, pin_w, 30.0, 11.0, color(if on { p.sel } else { p.panel }, 1.0));
+        stroke_rrect(pm, s, px + 0.6, cy - 14.4, pin_w - 1.2, 28.8, 10.5, color(if on || hov { p.sel } else { p.border }, 1.0), 1.2);
+        icons::draw(pm, "pin", px + 16.0, cy, 17.0, if on { p.sel_fg } else { p.text }, 1.0, s);
+        self.fonts.draw(pm, "Pin", px + 30.0, cy + 4.3, 12.5, Weight::Regular, if on { p.sel_fg } else { p.text }, 1.0, 0.0, s);
+        self.hits.push((px, cy - 15.0, pin_w, 30.0, Hit::Pin));
     }
 
     fn quiet_btn(&mut self, pm: &mut PixmapMut, p: &Pal, x: f32, cy: f32, t: &str, hit: Hit) -> f32 {
@@ -3996,6 +4088,7 @@ impl App {
             qalam_relief: Some(self.qalam_relief),
             qalam_shape: Some(self.qalam_shape),
             rows: Some(self.rows),
+            pinned: Some(self.pinned),
         };
         let _ = store::save(&self.data_dir.join("settings.json"), &st);
     }
