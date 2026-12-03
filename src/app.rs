@@ -331,6 +331,11 @@ pub struct App {
     /// being shown while sliding (0 … 1).
     smooth_orig: Option<Vec<[f32; 3]>>,
     smooth_strength: Option<f32>,
+    /// The mouse wheel's recent speed (notches a second) and direction, and when it
+    /// last turned: spinning faster zooms faster.
+    wheel_speed: f32,
+    wheel_dir: f32,
+    wheel_t: Option<Instant>,
     /// The paper is pinned: touches never slide it; a pinch zooms on the spot.
     pub pinned: bool,
     /// When the pen was last near the screen (hovering or drawing): touches within
@@ -589,6 +594,9 @@ fn smooth_tol(size: f32, st: f32) -> f32 {
     (size * 0.38 * st * st).max(0.05)
 }
 
+/// How much one mouse-wheel notch zooms when turned slowly (18 %).
+const WHEEL_STEP: f32 = 1.18;
+
 /// How long after the pen was last near the screen a touch still counts as the hand
 /// resting while writing (palm rejection).
 const PALM_GRACE: f32 = 0.8;
@@ -691,6 +699,9 @@ impl App {
             smooth_strength: None,
             rows: st.rows.unwrap_or(0.0).clamp(0.0, ROWS_MAX),
             pinned: st.pinned.unwrap_or(false),
+            wheel_speed: 0.0,
+            wheel_dir: 0.0,
+            wheel_t: None,
             pen_last: None,
             preset_previews: None,
             last_preset: 0,
@@ -2343,7 +2354,8 @@ impl App {
         if let Some(which) = self.left_knob_near(x, y, 26.0) {
             self.wheel_acc += if pixels { dy } else { dy * 36.0 };
             if self.wheel_acc.abs() >= 24.0 {
-                let up = self.wheel_acc < 0.0;
+                // the same way round as zooming in on the sheet: that roll turns knobs up
+                let up = self.wheel_acc > 0.0;
                 self.wheel_acc = 0.0;
                 let d = if up { 1 } else { -1 };
                 match which {
@@ -2361,7 +2373,10 @@ impl App {
                     LeftKnob::Size => self.adjust(0, d),
                     LeftKnob::Colour => self.adjust(3, d),
                     LeftKnob::Zoom => match self.armed_k() {
-                        None => self.zoom_centre(if up { 1.12 } else { 1.0 / 1.12 }),
+                        None => {
+                            let f = self.wheel_zoom_factor(if up { 1.0 } else { -1.0 });
+                            self.zoom_centre(f);
+                        }
                         Some(k) => self.adjust(k, d),
                     },
                 }
@@ -2372,7 +2387,7 @@ impl App {
         if dist(x, y, cx, cy) <= RS + SR + 6.0 {
             self.wheel_acc += if pixels { dy } else { dy * 36.0 };
             if self.wheel_acc.abs() >= 36.0 {
-                let d = if self.wheel_acc < 0.0 { 1 } else { -1 };
+                let d = if self.wheel_acc > 0.0 { 1 } else { -1 };
                 self.wheel_acc = 0.0;
                 self.step(d);
             }
@@ -2381,8 +2396,8 @@ impl App {
         if let Some(Hit::Value(k)) = self.hit_at(x, y) {
             self.wheel_acc += if pixels { dy } else { dy * 36.0 };
             if self.wheel_acc.abs() >= 24.0 {
-                // the same way round as the big knobs
-                let d = if self.wheel_acc < 0.0 { 1 } else { -1 };
+                // the same way round as zooming in on the sheet and the big knobs
+                let d = if self.wheel_acc > 0.0 { 1 } else { -1 };
                 self.wheel_acc = 0.0;
                 self.adjust(k, d);
             }
@@ -2396,11 +2411,31 @@ impl App {
             self.oy += dy;
             self.fitted = false;
         } else {
-            let f = if pixels { (dy * 0.01).exp() } else { 1.1f32.powf(dy) };
+            let f = if pixels { (dy * 0.01).exp() } else { self.wheel_zoom_factor(dy) };
             self.zoom_at(x, y, f);
             self.status = format!("Zoom {} %", (self.zoom * 100.0).round() as i32);
         }
         self.dirty = true;
+    }
+
+    /// How much to zoom for `notches` turns of the mouse wheel, accelerated: a slow
+    /// notch zooms WHEEL_STEP, and the faster the wheel spins the more each notch
+    /// zooms (up to about 4 ×), so a quick spin crosses the whole range in a moment
+    /// and a slow one stays precise. Turning back the other way starts slow again.
+    fn wheel_zoom_factor(&mut self, notches: f32) -> f32 {
+        let now = Instant::now();
+        let dir = notches.signum();
+        let dt = self.wheel_t.map_or(1.0, |t| now.duration_since(t).as_secs_f32()).clamp(0.004, 1.0);
+        self.wheel_t = Some(now);
+        if dt > 0.35 || dir != self.wheel_dir {
+            self.wheel_speed = 0.0;
+        } else {
+            let inst = notches.abs() / dt;
+            self.wheel_speed = self.wheel_speed * 0.55 + inst * 0.45;
+        }
+        self.wheel_dir = dir;
+        let boost = 1.0 + ((self.wheel_speed - 6.0) / 9.0).clamp(0.0, 3.0);
+        WHEEL_STEP.powf(notches * boost).clamp(0.4, 2.5)
     }
 
     pub fn zoom_at(&mut self, x: f32, y: f32, f: f32) {

@@ -292,6 +292,18 @@ pub fn run(data_dir: PathBuf, w: f32, h: f32, scale: f32, script: &str) -> Resul
             }
             "pin" => app.pinned = matches!(arg, "on" | "yes" | "true" | "1"),
             "wait" => std::thread::sleep(std::time::Duration::from_millis(arg.parse().unwrap_or(100))),
+            "linewheel" => {
+                // linewheel:N:MS — N mouse-wheel notches, MS apart (positive = zoom in)
+                let mut it = arg.split(':');
+                let n: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+                let ms: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(100);
+                for i in 0..n.abs() {
+                    if i > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    }
+                    app.wheel(0.0, n.signum() as f32, false);
+                }
+            }
             "fx" => app.qalam_fx = crate::inkfx::InkFx::from_key(arg).ok_or(format!("no effect {arg}"))?,
             "smooth" => app.click(Hit::SmoothQalam),
             "shot" => {
